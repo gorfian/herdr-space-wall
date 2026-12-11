@@ -1,0 +1,5 @@
+{
+  "layout:my-wall": {
+    "ctrl-shift-a": "space-wall.toggle"
+  }
+}

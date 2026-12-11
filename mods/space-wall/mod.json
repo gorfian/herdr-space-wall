@@ -1,0 +1,78 @@
+{
+  "place": "none",
+  "version": "1.1.0",
+  "title": "Space Wall",
+  "overlay": { "kind": "dialog", "width": 440, "height": 500 },
+  "palette": [
+    {
+      "title": "Space Wall: Toggle (Mission Control)",
+      "command": "space-wall.toggle",
+      "group": "Layout",
+      "words": "tile spaces grid wall mission control",
+      "about": "Toggle the full-window multi-space grid on or off (restores your exact layout and font size)"
+    },
+    {
+      "title": "Space Wall: Focus Mode (Hero + Side Stack)",
+      "command": "space-wall.focus",
+      "group": "Layout",
+      "words": "focus hero stack layout wall",
+      "about": "Switch between Focus (big left hero tile + stacked right tiles) and Auto grid"
+    },
+    {
+      "title": "Space Wall: Maximize / Restore Focused Tile",
+      "command": "space-wall.maximize",
+      "group": "Layout",
+      "words": "zoom solo maximize tile space wall",
+      "about": "Expand the focused tile to fill Space Wall while keeping the top bar and Cat Lounge visible"
+    },
+    {
+      "title": "Space Wall: Equalize Split Sizes",
+      "command": "space-wall.equalize",
+      "group": "Layout",
+      "words": "reset sizes balance equalize split panes wall",
+      "about": "Reset all dragged row and column splits back to even proportions"
+    },
+    {
+      "title": "Space Wall: Promote Focused Tile to Hero",
+      "command": "space-wall.promote",
+      "group": "Layout",
+      "words": "hero focus promote first tile wall",
+      "about": "Swap the focused tile into slot #1 (the Hero slot in Focus mode)"
+    },
+    {
+      "title": "Space Wall: Move Focused Tile Left",
+      "command": "space-wall.move_left",
+      "group": "Layout",
+      "words": "swap move reorder tile left wall",
+      "about": "Shift the focused tile one slot earlier in the wall"
+    },
+    {
+      "title": "Space Wall: Move Focused Tile Right",
+      "command": "space-wall.move_right",
+      "group": "Layout",
+      "words": "swap move reorder tile right wall",
+      "about": "Shift the focused tile one slot later in the wall"
+    },
+    {
+      "title": "Space Wall: Toggle Pixel-Cat Companions",
+      "command": "space-wall.cats",
+      "group": "Layout",
+      "words": "cats kawaii lounge pixel companions wall",
+      "about": "Show or hide pixel-art cat companions on tile headers and the bottom Cat Lounge dock"
+    },
+    {
+      "title": "Space Wall: Current Space Agents",
+      "command": "space-wall.space",
+      "group": "Layout",
+      "words": "tile agent wall current space",
+      "about": "Tile all live agents inside the current space"
+    },
+    {
+      "title": "Space Wall: All Live Agents",
+      "command": "space-wall.all",
+      "group": "Layout",
+      "words": "tile all agents grid wall",
+      "about": "Tile every live agent across all spaces and peered machines"
+    }
+  ]
+}

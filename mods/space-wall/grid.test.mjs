@@ -1,0 +1,399 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  applySpaceSwap,
+  breedForColor,
+  buildSpaceSlots,
+  catStateFor,
+  clampFontSize,
+  columnsFor,
+  cycleAttention,
+  densityMaxTiles,
+  extractNodeWeights,
+  formatElapsed,
+  groupItemsByMachine,
+  groupSpacesByMachine,
+  groupSpacesForWall,
+  groupUrgentStatus,
+  hasMergeableSpaces,
+  isDarkHex,
+  labelTab,
+  machineColorHex,
+  machineLabel,
+  maxJsonDepth,
+  moveSlot,
+  normalizeDensity,
+  pickSpaceTerminals,
+  promoteToHero,
+  reconcileSlots,
+  removeSlot,
+  rowSizes,
+  slotOwnsSpace,
+  switchCardTerminal,
+  terminalSlot,
+  terminalsForGroup,
+  terminalsForSpace,
+  toggleMaximizeKey,
+  wallLabels,
+  wallNavTarget,
+} from "./grid.js";
+
+test("agent views keep siblings in the same space independently maximizable across redraws", () => {
+  const spaces = [{ id: "s", name: "Studio", tabs: [] }];
+  const agents = ["t1", "t2"].map((address) => ({ space: "s", address }));
+  const slots = agents.map((a) => terminalSlot(a.space, a.address));
+  assert.notEqual(slots[0].key, slots[1].key);
+  const redraw = (slots, agents) => reconcileSlots(slots, spaces, [], agents, { perTerminal: true });
+  assert.deepEqual(redraw(slots, agents), slots);
+  assert.deepEqual(redraw([...slots].reverse(), agents), [slots[1], slots[0]]);
+  assert.deepEqual(redraw(slots, agents.slice(1)), [slots[1]]);
+  assert.deepEqual(redraw(slots, []), []);
+  assert.equal(reconcileSlots(slots, spaces, [], agents).length, 1);
+});
+
+test("rowSizes distributes tiles evenly with wider rows last", () => {
+  assert.deepEqual(rowSizes(0), []);
+  assert.deepEqual(rowSizes(1), [1]);
+  assert.deepEqual(rowSizes(2), [2]);
+  assert.deepEqual(rowSizes(3), [3]);
+  assert.deepEqual(rowSizes(4), [2, 2]);
+  assert.deepEqual(rowSizes(5), [2, 3]);
+  assert.deepEqual(rowSizes(6), [3, 3]);
+  assert.deepEqual(rowSizes(8), [2, 3, 3]);
+});
+
+test("columnsFor picks 2x2 for 4 tiles on standard widescreen and stacks on portrait", () => {
+  assert.equal(columnsFor(4, { width: 1920, height: 1080 }), 2);
+  assert.equal(columnsFor(6, { width: 1920, height: 1080 }), 3);
+  assert.equal(columnsFor(4, { width: 600, height: 1400 }), 1);
+});
+
+test("clampFontSize bounds font sizes safely", () => {
+  assert.equal(clampFontSize(11), 11);
+  assert.equal(clampFontSize(4), 8);
+  assert.equal(clampFontSize(30), 16);
+  assert.equal(clampFontSize("bad"), 11);
+});
+
+test("normalizeDensity and densityMaxTiles handle v3/v4 modes and v2 back-compat", () => {
+  assert.equal(normalizeDensity("focus"), "focus");
+  assert.equal(normalizeDensity("2x2"), "2x2");
+  assert.equal(normalizeDensity("3x2"), "3x2");
+  assert.equal(normalizeDensity(4), "2x2");
+  assert.equal(normalizeDensity(6), "3x2");
+  assert.equal(normalizeDensity(null), "auto");
+  assert.equal(densityMaxTiles("auto"), null);
+  assert.equal(densityMaxTiles("2x2"), 4);
+  assert.equal(densityMaxTiles("3x2"), 6);
+  assert.equal(densityMaxTiles("focus"), 5);
+});
+
+test("breedForColor and catStateFor map space colors and agent states deterministically", () => {
+  assert.equal(breedForColor("ansi3"), "marmalade");
+  assert.equal(breedForColor("#1b8a7e"), "matcha");
+  assert.equal(breedForColor("ansi5"), "lilac");
+  assert.equal(breedForColor("unknown", 2), "mochi");
+  assert.equal(catStateFor("working"), "working");
+  assert.equal(catStateFor("blocked"), "blocked");
+  assert.equal(catStateFor("done"), "done");
+  assert.equal(catStateFor("idle"), "idle");
+  assert.equal(catStateFor(null), "idle");
+});
+
+test("formatElapsed formats ms durations compactly", () => {
+  const now = 1_700_000_000_000;
+  assert.equal(formatElapsed(null, now), "");
+  assert.equal(formatElapsed(now - 25_000, now), "25s");
+  assert.equal(formatElapsed(now - 5 * 60_000, now), "5m");
+  assert.equal(formatElapsed(now - 3 * 3600_000, now), "3h");
+  assert.equal(formatElapsed(now - 2 * 86400_000, now), "2d");
+});
+
+test("buildSpaceSlots filters shell-only spaces in agents mode and keeps all in all mode", () => {
+  const spaces = [
+    { id: "sp-ops", name: "ops", status: "working", tabs: [{ id: "t1", index: 1, name: "1", active: true }] },
+    { id: "sp-bash", name: "scripts", status: null, tabs: [{ id: "t2", index: 1, name: "1", active: true }] },
+    { id: "sp-radio", name: "backend", status: "blocked", tabs: [{ id: "t3", index: 1, name: "1", active: true }] },
+  ];
+  const panes = [
+    { pane: "p1", tab: "t1", terminal: "t13", focused: true, status: "working", program: { name: "Antigravity", agent: true } },
+    { pane: "p2", tab: "t2", terminal: "t19", focused: false, status: null, program: { name: "bash", agent: false } },
+    { pane: "p3", tab: "t3", terminal: "devbox/t8", focused: false, status: "blocked", program: { name: "Claude Code", agent: true } },
+  ];
+  const agents = [
+    { space: "sp-ops", tab: "t1", address: "t13", status: "working", since: 1_700_000_000_000 },
+    { space: "sp-radio", tab: "t3", address: "devbox/t8", status: "blocked", since: 1_700_000_001_000 },
+  ];
+
+  assert.deepEqual(
+    buildSpaceSlots(spaces, panes, agents, { filter: "agents" }),
+    [
+      { spaceId: "sp-ops", terminal: "t13" },
+      { spaceId: "sp-radio", terminal: "devbox/t8" },
+    ],
+  );
+  assert.deepEqual(pickSpaceTerminals(spaces, panes, agents, { filter: "all" }), ["t13", "t19", "devbox/t8"]);
+
+  assert.deepEqual(
+    buildSpaceSlots(spaces, panes, agents, { filter: "all", maxTiles: 2, activeSpaceId: "sp-ops" }),
+    [
+      { spaceId: "sp-ops", terminal: "t13" },
+      { spaceId: "sp-radio", terminal: "devbox/t8" },
+    ],
+  );
+});
+
+test("cross-machine merge combines same-name spaces into one tile and groups tabs by machine", () => {
+  const spaces = [
+    { id: "sp-ops-workstation", name: "ops", machine: "workstation", status: "done", tabs: [{ id: "tf1", index: 1, name: "1", active: true }] },
+    { id: "sp-ops-local", name: "Ops", machine: null, status: "working", tabs: [{ id: "tl1", index: 1, name: "1", active: true }] },
+    { id: "sp-radio", name: "backend", machine: null, status: "blocked", tabs: [{ id: "tr1", index: 1, name: "1", active: true }] },
+  ];
+  const panes = [
+    { pane: "pf1", tab: "tf1", terminal: "workstation/t13", focused: false, status: "done", program: { name: "Antigravity", agent: true } },
+    { pane: "pl1", tab: "tl1", terminal: "t1d", focused: true, status: "working", program: { name: "Antigravity", agent: true } },
+    { pane: "pr1", tab: "tr1", terminal: "t8", focused: false, status: "blocked", program: { name: "Claude Code", agent: true } },
+  ];
+  const agents = [
+    { space: "sp-ops-workstation", tab: "tf1", address: "workstation/t13", status: "done" },
+    { space: "sp-ops-local", tab: "tl1", address: "t1d", status: "working" },
+    { space: "sp-radio", tab: "tr1", address: "t8", status: "blocked" },
+  ];
+
+  const groups = groupSpacesForWall(spaces, { mergeByName: true });
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].key, "name:ops");
+  // Local space is sorted first inside the merged group
+  assert.deepEqual(groups[0].spaceIds, ["sp-ops-local", "sp-ops-workstation"]);
+  assert.deepEqual(groups[0].machines, [null, "workstation"]);
+
+  const items = terminalsForGroup(groups[0].spaces, panes, agents);
+  const byMachine = groupItemsByMachine(items);
+  assert.equal(byMachine.length, 2);
+  assert.equal(byMachine[0].label, "local");
+  assert.equal(byMachine[0].items[0].terminal, "t1d");
+  assert.equal(byMachine[1].label, "workstation");
+  assert.equal(byMachine[1].items[0].terminal, "workstation/t13");
+
+  const slots = buildSpaceSlots(spaces, panes, agents, { filter: "agents", mergeByName: true });
+  assert.equal(slots.length, 2);
+  assert.equal(slots[0].key, "name:ops");
+  assert.deepEqual(slots[0].spaceIds, ["sp-ops-local", "sp-ops-workstation"]);
+  assert.equal(slots[0].terminal, "t1d");
+  assert.equal(slotOwnsSpace(slots[0], "sp-ops-workstation"), true);
+  assert.equal(slotOwnsSpace(slots[0], "sp-radio"), false);
+  assert.equal(groupUrgentStatus(groups[0].spaces, items), "done"); // done(3) > working(2)
+});
+
+test("machineLabel, machineColorHex, and isDarkHex adapt cleanly to light and dark themes", () => {
+  assert.equal(machineLabel(null), "local");
+  assert.equal(machineLabel("workstation"), "workstation");
+  assert.equal(isDarkHex("#1e1e24"), true);
+  assert.equal(isDarkHex("#f8f9fb"), false);
+  assert.equal(isDarkHex("#1e1e24ff"), true);
+  assert.equal(machineColorHex(null, false), "#1b8a7e");
+  assert.equal(machineColorHex(null, true), "#4fd1c5");
+  assert.equal(machineColorHex("workstation", false), machineColorHex("workstation", false));
+  assert.notEqual(machineColorHex("workstation", false), machineColorHex("workstation", true));
+});
+
+test("hasMergeableSpaces detects shared names cleanly", () => {
+  assert.equal(hasMergeableSpaces([{ name: "ops" }, { name: "app" }]), false);
+  assert.equal(hasMergeableSpaces([{ name: "ops", machine: null }, { name: "Ops", machine: "remote" }]), true);
+});
+
+test("reconcileSlots self-heals closed terminals, expands newly merged spaces, and drops dead slots", () => {
+  const spaces = [
+    { id: "sp-ops-l", name: "ops", machine: null, tabs: [{ id: "tl", index: 1, name: "1", active: true }] },
+    { id: "sp-ops-r", name: "ops", machine: "remote", tabs: [{ id: "tr", index: 1, name: "1", active: true }] },
+  ];
+  const panes = [
+    { pane: "pl", tab: "tl", terminal: "t2", focused: false, status: "working", program: { name: "Agent", agent: true } },
+    { pane: "pr", tab: "tr", terminal: "remote/t9", focused: false, status: "idle", program: { name: "Agent", agent: true } },
+  ];
+  const staleSlots = [
+    { key: "name:ops", name: "ops", spaceId: "sp-ops-l", spaceIds: ["sp-ops-l"], terminal: "t1-dead" },
+    { key: "name:gone", name: "gone", spaceId: "sp-gone", spaceIds: ["sp-gone"], terminal: "t99" },
+  ];
+  const healed = reconcileSlots(staleSlots, spaces, panes, [], { mergeByName: true });
+  assert.equal(healed.length, 1);
+  assert.deepEqual(healed[0].spaceIds, ["sp-ops-l", "sp-ops-r"]);
+  assert.equal(healed[0].terminal, "t2");
+});
+
+test("maxJsonDepth measures nested object/array depth accurately", () => {
+  assert.equal(maxJsonDepth("leaf"), 0);
+  assert.equal(maxJsonDepth({ a: 1 }), 1);
+  assert.equal(maxJsonDepth({ a: [{ b: { c: 1 } }] }), 4);
+});
+
+test("applySpaceSwap loads off-wall spaces, swaps on-wall spaces, and adds new tiles", () => {
+  const initial = [
+    { spaceId: "sp-1", terminal: "t1" },
+    { spaceId: "sp-2", terminal: "t2" },
+  ];
+  const loaded = applySpaceSwap(initial, 1, "sp-3", "t3");
+  assert.deepEqual(loaded, [
+    { spaceId: "sp-1", terminal: "t1" },
+    { spaceId: "sp-3", terminal: "t3" },
+  ]);
+  const swapped = applySpaceSwap(loaded, 0, "sp-3", "t3");
+  assert.deepEqual(swapped, [
+    { spaceId: "sp-3", terminal: "t3" },
+    { spaceId: "sp-1", terminal: "t1" },
+  ]);
+  const added = applySpaceSwap(swapped, "add", "sp-2", "t2");
+  assert.equal(added.length, 3);
+  assert.deepEqual(added[2], { spaceId: "sp-2", terminal: "t2" });
+  assert.deepEqual(applySpaceSwap(added, "add", "sp-1", "t1"), added);
+});
+
+test("promoteToHero, moveSlot, toggleMaximizeKey, and extractNodeWeights handle WM operations", () => {
+  const slots = [
+    { spaceId: "sp-1", terminal: "t1" },
+    { spaceId: "sp-2", terminal: "t2" },
+    { spaceId: "sp-3", terminal: "t3" },
+  ];
+  assert.deepEqual(promoteToHero(slots, 2), [
+    { spaceId: "sp-3", terminal: "t3" },
+    { spaceId: "sp-2", terminal: "t2" },
+    { spaceId: "sp-1", terminal: "t1" },
+  ]);
+  assert.equal(promoteToHero(slots, 0), slots);
+  assert.deepEqual(moveSlot(slots, 1, -1), [
+    { spaceId: "sp-2", terminal: "t2" },
+    { spaceId: "sp-1", terminal: "t1" },
+    { spaceId: "sp-3", terminal: "t3" },
+  ]);
+  assert.deepEqual(moveSlot(slots, 1, 1), [
+    { spaceId: "sp-1", terminal: "t1" },
+    { spaceId: "sp-3", terminal: "t3" },
+    { spaceId: "sp-2", terminal: "t2" },
+  ]);
+  assert.equal(moveSlot(slots, 0, -1), slots);
+  assert.equal(moveSlot(slots, 2, 1), slots);
+
+  assert.equal(toggleMaximizeKey(null, "name:ops"), "name:ops");
+  assert.equal(toggleMaximizeKey("name:ops", "name:ops"), null);
+  assert.equal(toggleMaximizeKey("name:ops", "name:radio"), "name:radio");
+
+  const tree = {
+    id: "root",
+    children: [
+      { id: "space-wall-row-0", size: { weight: 1.4 }, children: [{ id: "space-wall-card-0", size: { weight: 2.1 } }] },
+      { id: "space-wall-row-1", size: { px: 38 } },
+    ],
+  };
+  assert.deepEqual(extractNodeWeights(tree), {
+    "space-wall-row-0": 1.4,
+    "space-wall-card-0": 2.1,
+  });
+});
+
+test("cycleAttention walks through urgent agents and wraps cleanly", () => {
+  const list = [{ address: "t1" }, { address: "t2" }, { address: "t3" }];
+  assert.equal(cycleAttention(list, "other").address, "t1");
+  assert.equal(cycleAttention(list, "t1").address, "t2");
+  assert.equal(cycleAttention(list, "t2").address, "t3");
+  assert.equal(cycleAttention(list, "t3").address, "t1");
+  assert.equal(cycleAttention([], "t1"), null);
+});
+
+test("wallNavTarget supports both grid mode and Focus hero+stack mode", () => {
+  const rows = [
+    ["t1", "t2"],
+    ["t3", "t4", "t5"],
+  ];
+  assert.equal(wallNavTarget("right", "t1", { mode: "grid", rows }), "t2");
+  assert.equal(wallNavTarget("down", "t2", { mode: "grid", rows }), "t5");
+  assert.equal(wallNavTarget("up", "t3", { mode: "grid", rows }), "t1");
+
+  const focus = { hero: "t1", side: ["t2", "t3", "t4"] };
+  assert.equal(wallNavTarget("right", "t1", { mode: "focus", focus }), "t2");
+  assert.equal(wallNavTarget("left", "t3", { mode: "focus", focus }), "t1");
+  assert.equal(wallNavTarget("down", "t2", { mode: "focus", focus }), "t3");
+  assert.equal(wallNavTarget("up", "t4", { mode: "focus", focus }), "t3");
+  assert.equal(wallNavTarget("up", "t2", { mode: "focus", focus }), null);
+});
+
+test("groupSpacesByMachine puts local spaces first and sorts remotes", () => {
+  const grouped = groupSpacesByMachine([
+    { id: "1", machine: "devbox" },
+    { id: "2", machine: "" },
+    { id: "3", machine: "workstation" },
+    { id: "4", machine: null },
+  ]);
+  assert.deepEqual(
+    grouped.map((g) => [g.label, g.spaces.map((s) => s.id)]),
+    [
+      ["This computer", ["2", "4"]],
+      ["devbox", ["1"]],
+      ["workstation", ["3"]],
+    ],
+  );
+});
+
+test("switchCardTerminal and removeSlot update cards cleanly", () => {
+  const slots = [
+    { spaceId: "sp-1", terminal: "t1" },
+    { spaceId: "sp-2", terminal: "t2" },
+  ];
+  assert.deepEqual(switchCardTerminal(slots, 0, "t1b"), [
+    { spaceId: "sp-1", terminal: "t1b" },
+    { spaceId: "sp-2", terminal: "t2" },
+  ]);
+  const one = removeSlot(slots, 0);
+  assert.deepEqual(one, [{ spaceId: "sp-2", terminal: "t2" }]);
+  assert.deepEqual(removeSlot(one, 0), one);
+});
+
+test("terminalsForSpace returns all tabs in a space with agent status, since, and machine", () => {
+  const space = {
+    id: "sp-ops",
+    name: "ops",
+    machine: "workstation",
+    tabs: [
+      { id: "tb1", index: 1, name: "1", named: false, active: true },
+      { id: "tb2", index: 2, name: "claude", named: true, active: false },
+    ],
+  };
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t13", focused: true, status: "idle", program: { name: "Antigravity", agent: true } },
+    { pane: "p2", tab: "tb2", terminal: "t1c", focused: false, status: "working", program: { name: "Claude Code", agent: true } },
+  ];
+  const agents = [{ space: "sp-ops", tab: "tb2", address: "t1c", status: "working", since: 1_700_000_000_000 }];
+  const items = terminalsForSpace(space, panes, agents);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].tabName, "Antigravity");
+  assert.equal(items[0].machine, "workstation");
+  assert.equal(items[1].tabName, "claude");
+  assert.equal(items[1].status, "working");
+  assert.equal(items[1].since, 1_700_000_000_000);
+});
+
+test("wall names follow full terminal addresses, preserve custom tabs and clear cleanly", () => {
+  const labels = wallLabels([
+    { address: "t1", labels: { "space-wall.name": "Nova", "space-wall.info": "Map controls" } },
+    { address: "studio/t1", labels: { "space-wall.name": "Ember" } },
+    { address: "t2", labels: { "space-wall.name": " ", where: "irrelevant" } },
+  ]);
+  const tab = { terminal: "t1", tabName: "Builder", title: "Draft" };
+  assert.deepEqual(labelTab(tab, labels), { ...tab, tabName: "Nova", title: "Builder · Map controls · Draft" });
+  assert.equal(labelTab({ ...tab, terminal: "studio/t1" }, labels).tabName, "Ember");
+  const named = labelTab({ ...tab, named: true, tabName: "Tests" }, labels);
+  assert.equal(named.tabName, "Tests");
+  assert.equal(named.title, "Nova · Map controls · Draft");
+  assert.equal(labelTab(tab, wallLabels([])), tab);
+  assert.equal(labels.has("t2"), false);
+});
+
+test("terminal labels are bounded plain text and ignore unrelated metadata", () => {
+  const tags = wallLabels([
+    { address: "t2", labels: { "space-wall.info": "  check\nmap\u202e  ", other: "private" } },
+    { address: "t3", labels: { "space-wall.name": "🐱".repeat(50), "space-wall.info": 123 } },
+    { address: "t4" },
+  ]);
+  assert.deepEqual(tags.get("t2"), { name: "", info: "check map" });
+  assert.deepEqual(tags.get("t3"), { name: "🐱".repeat(40), info: "" });
+  assert.equal(tags.size, 2);
+});
