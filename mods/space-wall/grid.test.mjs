@@ -10,11 +10,13 @@ import {
   cycleAttention,
   densityMaxTiles,
   extractNodeWeights,
+  findSpawnedTerminal,
   formatElapsed,
   groupItemsByMachine,
   groupSpacesByMachine,
   groupSpacesForWall,
   groupUrgentStatus,
+  hasDeadSlotTerminal,
   hasMergeableSpaces,
   isDarkHex,
   labelTab,
@@ -396,4 +398,59 @@ test("terminal labels are bounded plain text and ignore unrelated metadata", () 
   assert.deepEqual(tags.get("t2"), { name: "", info: "check map" });
   assert.deepEqual(tags.get("t3"), { name: "🐱".repeat(40), info: "" });
   assert.equal(tags.size, 2);
+});
+
+test("findSpawnedTerminal detects newly created tab in target space and respects TTL", () => {
+  const spaces = [
+    {
+      id: "sp-ops",
+      name: "ops",
+      folder: "/work/ops",
+      tabs: [
+        { id: "tb1", index: 1, name: "1", named: false, active: true },
+        { id: "tb2", index: 2, name: "2", named: false, active: false },
+      ],
+    },
+  ];
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1", cwd: "/work/ops/sub", program: { name: "bash" } },
+    { pane: "p2", tab: "tb2", terminal: "t2", cwd: "/work/ops/sub", program: { name: "Claude Code", agent: true } },
+  ];
+  const items = terminalsForSpace(spaces[0], panes, []);
+  assert.equal(items[0].cwd, "/work/ops/sub");
+
+  const pending = { kind: "tab", slotIdx: 0, spaceId: "sp-ops", before: ["t1"], at: 1000 };
+  assert.deepEqual(findSpawnedTerminal(pending, spaces, panes, [], 2500), {
+    kind: "tab",
+    slotIdx: 0,
+    spaceId: "sp-ops",
+    terminal: "t2",
+  });
+  // Expired intent returns null
+  assert.equal(findSpawnedTerminal(pending, spaces, panes, [], 20000), null);
+  // Before new tab appears returns null
+  assert.equal(findSpawnedTerminal(pending, spaces, [panes[0]], [], 2500), null);
+});
+
+test("findSpawnedTerminal detects newly created space and returns its lead terminal", () => {
+  const spaces = [
+    { id: "sp-old", name: "old", tabs: [{ id: "tb1", index: 1, name: "1", active: true }] },
+    { id: "sp-new", name: "new", tabs: [{ id: "tb2", index: 1, name: "1", active: true }] },
+  ];
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "t9" },
+  ];
+  const pending = { kind: "space", slotTarget: "add", beforeSpaces: ["sp-old"], at: 1000 };
+  const found = findSpawnedTerminal(pending, spaces, panes, [], 2000);
+  assert.equal(found?.kind, "space");
+  assert.equal(found?.space?.id, "sp-new");
+  assert.equal(found?.terminal, "t9");
+});
+
+test("hasDeadSlotTerminal flags slots whose active terminal closed", () => {
+  const spaces = [{ id: "sp-1", name: "a", tabs: [{ id: "tb1", index: 1, name: "1", active: true }] }];
+  const panes = [{ pane: "p1", tab: "tb1", terminal: "t1" }];
+  assert.equal(hasDeadSlotTerminal([{ spaceId: "sp-1", terminal: "t1" }], spaces, panes, []), false);
+  assert.equal(hasDeadSlotTerminal([{ spaceId: "sp-1", terminal: "t-closed" }], spaces, panes, []), true);
 });

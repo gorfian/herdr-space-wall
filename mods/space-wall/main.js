@@ -16,6 +16,7 @@ import {
   checking,
   closeOverlay,
   focused,
+  knownAgents,
   layout,
   nextCommand,
   notify,
@@ -44,11 +45,13 @@ import {
   cycleAttention,
   densityMaxTiles,
   extractNodeWeights,
+  findSpawnedTerminal,
   formatElapsed,
   groupItemsByMachine,
   groupSpacesByMachine,
   groupSpacesForWall,
   groupUrgentStatus,
+  hasDeadSlotTerminal,
   hasMergeableSpaces,
   isDarkHex,
   labelTab,
@@ -65,6 +68,7 @@ import {
   switchCardTerminal,
   terminalSlot,
   terminalsForGroup,
+  terminalsForSpace,
   toggleMaximizeKey,
   wallLabels,
   wallNavTarget,
@@ -78,6 +82,8 @@ const LOUNGE_ID = `${WALL_ID}-lounge`;
 const STATE_KEY = "space-wall.saved";
 const SIZE_KEY = "space-wall.size";
 const PREFS_KEY = "space-wall.prefs";
+const PENDING_TAB_KEY = "space-wall.pending-tab";
+const KNOWN_AGENTS_KEY = "new-menu.agents";
 
 // Invisible at rest so tiles stay airy; lights up in accent color on hover/drag.
 const SPLIT_DIVIDER = { width: 2, color: "#00000000", hover: "accent", active: "accent" };
@@ -431,6 +437,7 @@ function exitWall(targetPane = null) {
 
   run("layout.set", { layout: restored });
   setShared(STATE_KEY, null);
+  setShared(PENDING_TAB_KEY, null);
   if (focusPane) run("pane.focus", { pane: focusPane });
 }
 
@@ -611,8 +618,55 @@ function go(direction) {
   if (target) run("pane.focus", { terminal: target });
 }
 
+function openNewTabMenu(slotIdx, spaceId = null) {
+  const saved = shared(STATE_KEY);
+  const slots = saved?.slots ?? [];
+  const idx = Number.isInteger(slotIdx) && slotIdx >= 0 && slotIdx < slots.length ? slotIdx : focusedSlotIndex(slots);
+  if (idx < 0 || !slots[idx]) {
+    notify({ title: "Space Wall", body: "Open Space Wall first to create a tab in a tile.", level: "info" });
+    return;
+  }
+  const slotObj = slots[idx];
+  const sp = spaces();
+  const groupSpaces = resolveSlotSpaces(slotObj, sp);
+  const ps = panes();
+  const ag = agents();
+  const items = terminalsForGroup(groupSpaces, ps, ag);
+  const activeItem = items.find((i) => i.terminal === slotObj.terminal) ?? items[0];
+  const targetSpaceId = spaceId ?? activeItem?.spaceId ?? groupSpaces[0]?.id ?? slotObj.spaceId;
+  openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: 260,
+    props: { newTab: true, slot: idx, spaceId: targetSpaceId },
+  });
+}
+
+function applySpawned(found) {
+  const saved = shared(STATE_KEY);
+  setShared(PENDING_TAB_KEY, null);
+  if (!saved?.slots?.length || !findNode(layout(), WALL_ID)) return;
+  if (found.kind === "space") {
+    const prefs = getPrefs();
+    const groups = groupSpacesForWall(spaces(), { mergeByName: prefs.merge });
+    const grp = groups.find((g) => g.spaceIds.includes(found.space.id));
+    const targetSlot = grp
+      ? { key: grp.key, name: grp.name, spaceId: grp.spaceIds[0], spaceIds: grp.spaceIds, terminal: found.terminal }
+      : { spaceId: found.space.id, spaceIds: [found.space.id], terminal: found.terminal };
+    const next = applySpaceSwap(saved.slots, found.slotTarget, targetSlot);
+    applyWallSlots(next, { focusTerminal: found.terminal, preserveWeights: found.slotTarget !== "add", maximizedKey: null });
+    return;
+  }
+  const idx = found.slotIdx;
+  if (idx >= 0 && idx < saved.slots.length) {
+    const next = switchCardTerminal(saved.slots, idx, found.terminal);
+    applyWallSlots(next, { focusTerminal: found.terminal, preserveWeights: true });
+  }
+}
+
 const COMMANDS = {
   toggle: () => toggle("spaces"),
+  new_tab: () => openNewTabMenu(-1),
   space: () => toggle("space"),
   all: () => toggle("all"),
   focus: () => {
@@ -1129,6 +1183,7 @@ function renderCardHeader(p) {
     const chars = [...rawLabel];
     const label = chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("")}…` : rawLabel;
     const elapsed = item.isAgent && (selected || item.status === "blocked" || item.status === "working") ? formatElapsed(item.since, now) : "";
+    const tipBase = `${machineLabel(item.machine)} · ${item.title ? `${item.tabName} — ${item.title}` : item.tabName}`;
     return h_flex()
       .id(pillKey)
       .h(20)
@@ -1141,13 +1196,47 @@ function renderCardHeader(p) {
       .text_size(11)
       .when(selected, (el) => el.bg(t.selected).text_color(t.foreground).font_medium().border(1).border_color(t.border))
       .when(!selected, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .tooltip(`${machineLabel(item.machine)} · ${item.title ? `${item.tabName} — ${item.title}` : item.tabName}`)
-      .on_mouse_down("left", stop)
+      .tooltip(item.tabId ? `${tipBase} (double-click rename · right-click menu)` : tipBase)
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count === 2 && item.tabId) run("tab.rename", { id: item.tabId });
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        if (item.tabId) {
+          openOverlay({
+            mod: "menu",
+            kind: "popup",
+            width: 200,
+            props: { tab: "tab", target: { id: item.tabId, space: item.spaceId } },
+          });
+        }
+      })
       .on_click(() => attempt(() => pickTab(item.terminal)))
       .child(statusBadge(t, item.status, true))
       .when(Boolean(iconEl), (el) => el.child(iconEl))
       .child(label)
-      .when(Boolean(elapsed), (el) => el.child(div().text_size(9.5).text_color(t.dim).child(elapsed)));
+      .when(Boolean(elapsed), (el) => el.child(div().text_size(9.5).text_color(t.dim).child(elapsed)))
+      .when(Boolean(selected && item.tabId), (el) =>
+        el.child(
+          h_flex()
+            .id(`${pillKey}-close`)
+            .size(14)
+            .rounded(3)
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Close tab")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              attempt(() => run("tab.close", { id: item.tabId }));
+            })
+            .child(svg("mods/pane/close.svg").size(9)),
+        ),
+      );
   };
 
   let tabAreaChildren;
@@ -1192,6 +1281,26 @@ function renderCardHeader(p) {
     }
   }
 
+  const displayName = primarySpace?.name ?? slotObj.name ?? p.spaceId;
+  // In-tile "+" button to launch a new terminal or agent tab directly inside this tile's space
+  const targetNewTabSpaceId = activeItem?.spaceId ?? primarySpace?.id ?? p.spaceId;
+  tabAreaChildren.push(
+    h_flex()
+      .id(`wall-newtab-${slotIdx}`)
+      .size(20)
+      .rounded(5)
+      .items_center()
+      .justify_center()
+      .flex_none()
+      .cursor_pointer()
+      .text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(isMultiMachine ? `New tab in ${displayName} (pick machine & agent)` : `New tab in ${displayName}`)
+      .on_mouse_down("left", stop)
+      .on_click(() => attempt(() => openNewTabMenu(slotIdx, targetNewTabSpaceId)))
+      .child(svg("mods/workspace-chrome/plus.svg").size(12)),
+  );
+
   const iconAction = (id, label, tip, onClick, active = false) =>
     h_flex()
       .id(id)
@@ -1209,7 +1318,6 @@ function renderCardHeader(p) {
       .on_click(() => attempt(onClick))
       .child(label);
 
-  const displayName = primarySpace?.name ?? slotObj.name ?? p.spaceId;
   const spaceAvatar = prefs.cats
     ? image(catSpritePath(breed, urgentStatus)).w(22).h(22).flex_none()
     : h_flex()
@@ -1584,69 +1692,105 @@ function renderSpacePicker(p) {
     .p(12)
     .gap(8)
     .child(
-      h_flex()
-        .items_center()
-        .justify_between()
+      v_flex()
+        .gap(3)
         .pb(6)
         .border_b(1)
         .border_color(t.border)
         .child(
-          v_flex()
-            .gap(1)
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
             .child(
               div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
                 .text_size(13.5)
                 .font_semibold()
                 .text_color(t.foreground)
                 .child(isAdd ? "Add Space to Wall" : `Switch Space in Tile #${Number(p.slot) + 1}`),
             )
             .child(
-              div()
-                .text_size(11)
-                .text_color(t.muted)
-                .child("Pick an off-wall space to load it, or an on-wall space to swap."),
+              h_flex()
+                .gap(6)
+                .items_center()
+                .flex_none()
+                .child(
+                  h_flex()
+                    .id("wall-picker-newspace")
+                    .h(24)
+                    .px(8)
+                    .gap(4)
+                    .rounded(6)
+                    .bg(withAlpha(t.accent, "1c"))
+                    .border(1)
+                    .border_color(withAlpha(t.accent, "55"))
+                    .items_center()
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(t.accent)
+                    .hover((s) => s.bg(withAlpha(t.accent, "2e")))
+                    .tooltip("Create a new space and add it to the wall")
+                    .on_click(() =>
+                      attempt(() => {
+                        const beforeSpaces = sp.map((s) => s.id);
+                        setShared(PENDING_TAB_KEY, { kind: "space", slotTarget: p.slot, beforeSpaces, at: Date.now() });
+                        closeOverlay(p.overlay);
+                        run("space.new", { focus: false });
+                      }),
+                    )
+                    .child(svg("mods/workspace-chrome/plus.svg").size(11))
+                    .child("New space"),
+                )
+                .child(
+                  h_flex()
+                    .id("wall-picker-reset")
+                    .h(24)
+                    .px(8)
+                    .rounded(6)
+                    .bg(t.raised)
+                    .border(1)
+                    .border_color(t.border)
+                    .items_center()
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .tooltip("Restore default auto-picked wall slots & equal sizes")
+                    .on_click(() =>
+                      attempt(() => {
+                        closeOverlay(p.overlay);
+                        resetWallSlots();
+                      }),
+                    )
+                    .child("Reset wall"),
+                )
+                .child(
+                  h_flex()
+                    .id("wall-picker-close")
+                    .size(24)
+                    .rounded(6)
+                    .items_center()
+                    .justify_center()
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click(() => closeOverlay(p.overlay))
+                    .child(svg("mods/pane/close.svg").size(13)),
+                ),
             ),
         )
         .child(
-          h_flex()
-            .gap(6)
-            .items_center()
-            .child(
-              h_flex()
-                .id("wall-picker-reset")
-                .h(24)
-                .px(8)
-                .rounded(6)
-                .bg(t.raised)
-                .border(1)
-                .border_color(t.border)
-                .items_center()
-                .cursor_pointer()
-                .text_size(11)
-                .text_color(t.muted)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Restore default auto-picked wall slots & equal sizes")
-                .on_click(() =>
-                  attempt(() => {
-                    closeOverlay(p.overlay);
-                    resetWallSlots();
-                  }),
-                )
-                .child("Reset wall"),
-            )
-            .child(
-              h_flex()
-                .id("wall-picker-close")
-                .size(24)
-                .rounded(6)
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(t.muted)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_click(() => closeOverlay(p.overlay))
-                .child(svg("mods/pane/close.svg").size(13)),
-            ),
+          div()
+            .text_size(11)
+            .text_color(t.muted)
+            .child("Pick an off-wall space to load it, or an on-wall space to swap."),
         ),
     )
     .child(v_flex().flex_1().min_h(0).gap(3).overflow_y_scrollbar().children(listChildren));
@@ -1683,11 +1827,201 @@ function renderLauncherButton() {
     );
 }
 
+function renderNewTabMenu(view, p) {
+  const t = theme();
+  const dark = isDarkHex(t.background);
+  const sp = spaces();
+  const ps = panes();
+  const ag = agents();
+  const saved = shared(STATE_KEY);
+  const slots = saved?.slots ?? [];
+  const slotIdx = Number(p.slot);
+  const slotObj = slots[slotIdx] ?? { spaceId: p.spaceId, spaceIds: [p.spaceId] };
+  const groupSpaces = resolveSlotSpaces(slotObj, sp);
+  const targetSpace = groupSpaces.find((s) => s.id === view.selectedSpaceId) ?? groupSpaces[0] ?? sp.find((s) => s.id === p.spaceId);
+  const machine = targetSpace?.machine || null;
+  const where = machine ?? "";
+  const agentList = view.agentsByMachine?.[where] ?? shared(KNOWN_AGENTS_KEY)?.[where] ?? [];
+  const installed = agentList.filter((a) => a.installed);
+  const failed = Boolean(view.failedByMachine?.[where]);
+
+  const activeItems = targetSpace ? terminalsForSpace(targetSpace, ps, ag) : [];
+  const activeInSpace = activeItems.find((i) => i.terminal === slotObj.terminal) ?? activeItems[0];
+  const targetFolder = activeInSpace?.cwd || targetSpace?.folder || null;
+
+  const launchTab = (argv) => {
+    if (!targetSpace) return;
+    const before = terminalsForSpace(targetSpace, ps, ag).map((i) => i.terminal);
+    setShared(PENDING_TAB_KEY, { kind: "tab", slotIdx, spaceId: targetSpace.id, before, at: Date.now() });
+    closeOverlay(p.overlay);
+    const args = { space: targetSpace.id, focus: false };
+    if (targetFolder) args.folder = targetFolder;
+    if (argv) args.argv = argv;
+    run("tab.new", args);
+  };
+
+  const row = (id, icon, name, onClick, hint = "") =>
+    h_flex()
+      .id(id)
+      .h(30)
+      .px(9)
+      .gap(9)
+      .rounded(7)
+      .items_center()
+      .flex_none()
+      .cursor_pointer()
+      .text_color(t.foreground)
+      .hover((s) => s.bg(t.selected))
+      .on_mouse_down("left", stop)
+      .on_click(() => attempt(onClick))
+      .child(icon)
+      .child(div().flex_1().truncate().child(name))
+      .when(Boolean(hint), (el) => el.child(div().text_size(11).text_color(t.dim).child(hint)));
+
+  const headerH = groupSpaces.length > 1 ? 54 : 30;
+  const totalH = Math.min(460, headerH + 74 + Math.max(1, installed.length) * 30);
+
+  return v_flex()
+    .id("space-wall-new-tab")
+    .track_focus(view.handle)
+    .w_full()
+    .h(totalH)
+    .bg(t.popover)
+    .p(6)
+    .gap(2)
+    .text_size(12.5)
+    .on_key_down((e) => {
+      if (e.key === "escape") {
+        closeOverlay(p.overlay);
+        return;
+      }
+      if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
+      const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
+      if (agent) attempt(() => launchTab(agent.run));
+    })
+    .child(
+      v_flex()
+        .px(7)
+        .pt(3)
+        .pb(4)
+        .gap(5)
+        .border_b(1)
+        .border_color(t.border)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .child(
+              div()
+                .truncate()
+                .text_size(11.5)
+                .font_semibold()
+                .text_color(t.muted)
+                .child(`New tab in ${targetSpace?.name ?? "space"}`),
+            )
+            .when(Boolean(machine && groupSpaces.length <= 1), (el) => el.child(machineChip(machine, dark, true))),
+        )
+        .when(groupSpaces.length > 1, (el) =>
+          el.child(
+            h_flex()
+              .gap(4)
+              .items_center()
+              .children(
+                groupSpaces.map((gs) => {
+                  const m = gs.machine || null;
+                  const mc = machineColorHex(m, dark);
+                  const active = gs.id === targetSpace?.id;
+                  return h_flex()
+                    .id(`wall-nt-m-${gs.id}`)
+                    .h(20)
+                    .px(7)
+                    .gap(4)
+                    .rounded(5)
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(10.5)
+                    .when(active, (b) => b.bg(withAlpha(mc, "28")).border(1).border_color(mc).text_color(mc).font_semibold())
+                    .when(!active, (b) => b.bg(t.raised).border(1).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover)))
+                    .on_mouse_down("left", stop)
+                    .on_click((_e, cx) => {
+                      view.selectedSpaceId = gs.id;
+                      view.ensureAgentsFor(m, cx);
+                      cx.notify();
+                    })
+                    .child(div().size(5).rounded(3).bg(mc))
+                    .child(machineLabel(m));
+                }),
+              ),
+          ),
+        ),
+    )
+    .child(row("wall-nt-shell", svg("icons/shell.svg").size(14).text_color(t.foreground), "Terminal", () => launchTab(null)))
+    .child(div().px(9).pt(6).pb(2).text_size(10.5).font_semibold().text_color(t.dim).child("Start an agent"))
+    .child(
+      v_flex()
+        .flex_1()
+        .min_h(0)
+        .overflow_y_scrollbar()
+        .children(
+          installed.map((a, i) =>
+            row(
+              `wall-nt-ag-${a.key}`,
+              a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14),
+              a.name,
+              () => launchTab(a.run),
+              i < 9 ? String(i + 1) : "",
+            ),
+          ),
+        )
+        .when(installed.length === 0, (el) =>
+          el.child(
+            div()
+              .px(9)
+              .py(6)
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(failed ? "Could not check installed agents" : "Checking installed agents…"),
+          ),
+        ),
+    );
+}
+
 export default class SpaceWall extends View {
+  ensureAgentsFor(machine, cx) {
+    const where = machine ?? "";
+    if (this.loadingByMachine[where]) return;
+    this.loadingByMachine[where] = true;
+    cx.spawn(async (cx) => {
+      try {
+        const list = await knownAgents({ on: machine });
+        this.agentsByMachine[where] = list;
+        this.failedByMachine[where] = false;
+        setShared(KNOWN_AGENTS_KEY, { ...(shared(KNOWN_AGENTS_KEY) ?? {}), [where]: list });
+      } catch {
+        this.failedByMachine[where] = true;
+      } finally {
+        this.loadingByMachine[where] = false;
+        cx.notify();
+      }
+    });
+  }
+
   init(_props, cx) {
     const p = props() ?? {};
     this.probe = p.probe ?? null;
+    this._syncSig = null;
     if (this.probe || checking()) return;
+    if (p.newTab) {
+      this.selectedSpaceId = p.spaceId ?? null;
+      this.agentsByMachine = { ...(shared(KNOWN_AGENTS_KEY) ?? {}) };
+      this.failedByMachine = {};
+      this.loadingByMachine = {};
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      const target = spaces().find((s) => s.id === this.selectedSpaceId);
+      this.ensureAgentsFor(target?.machine || null, cx);
+      return;
+    }
     if (p.nav) {
       cx.spawn(async () => {
         for (;;) {
@@ -1709,7 +2043,7 @@ export default class SpaceWall extends View {
     });
   }
 
-  render() {
+  render(cx) {
     const p = props() ?? {};
     if (this.probe) {
       const side = this.probe;
@@ -1718,10 +2052,36 @@ export default class SpaceWall extends View {
         .size_full()
         .on_size_change((size) => attempt(() => report(side, size)));
     }
-    if (p.bar) return renderTopBar();
+    if (p.bar) {
+      if (!checking()) {
+        const sp = spaces();
+        const ps = panes();
+        const ag = agents();
+        const pending = shared(PENDING_TAB_KEY);
+        const spawned = findSpawnedTerminal(pending, sp, ps, ag, Date.now());
+        if (spawned) {
+          const sig = `spawn:${spawned.kind}:${spawned.terminal}`;
+          if (this._syncSig !== sig) {
+            this._syncSig = sig;
+            cx.spawn(async () => attempt(() => applySpawned(spawned)));
+          }
+        } else {
+          const saved = shared(STATE_KEY);
+          if (saved?.slots?.length && hasDeadSlotTerminal(saved.slots, sp, ps, ag)) {
+            const sig = `heal:${saved.slots.map((s) => s.terminal).join(",")}:${ps.length}`;
+            if (this._syncSig !== sig) {
+              this._syncSig = sig;
+              cx.spawn(async () => attempt(() => applyWallSlots(saved.slots, { focusTerminal: focused()?.terminal, preserveWeights: true })));
+            }
+          }
+        }
+      }
+      return renderTopBar();
+    }
     if (p.card) return renderCardHeader(p);
     if (p.lounge) return renderCatLounge();
     if (p.picker) return renderSpacePicker(p);
+    if (p.newTab) return renderNewTabMenu(this, p);
     if (p.button) return renderLauncherButton();
     return div();
   }

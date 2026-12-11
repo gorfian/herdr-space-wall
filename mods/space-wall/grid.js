@@ -200,6 +200,7 @@ export function terminalsForSpace(space, paneList, agentList) {
         pane: p.pane,
         spaceId: space.id,
         machine,
+        cwd: p.cwd || space.folder || null,
         tabId: tab.id,
         named: tab.named,
         tabName: tab.named ? tab.name : (p.program?.name || tab.name || String(tab.index)),
@@ -222,6 +223,7 @@ export function terminalsForSpace(space, paneList, agentList) {
         pane: a.pane ?? null,
         spaceId: space.id,
         machine,
+        cwd: space.folder || null,
         tabId: a.tab ?? null,
         named: tabs.find((tab) => tab.id === a.tab)?.named,
         tabName: a.tab_name || a.program?.name || a.app || "Agent",
@@ -674,4 +676,58 @@ export function groupSpacesByMachine(spaceList) {
     result.push({ key, label: key, spaces: groups.get(key) });
   }
   return result;
+}
+
+/**
+ * Resolve a pending in-wall tab or space creation intent once the newly spawned terminal appears.
+ * Returns:
+ *   - { kind: "tab", slotIdx, spaceId, terminal } when a new terminal spawns in pending.spaceId
+ *   - { kind: "space", slotTarget, space, terminal } when a new space spawns with a live terminal
+ *   - null if expired or not yet spawned
+ */
+export function findSpawnedTerminal(pending, spaceList, paneList, agentList, now = Date.now(), ttlMs = 15000) {
+  if (!pending || typeof pending !== "object") return null;
+  if (typeof pending.at !== "number" || now - pending.at > ttlMs) return null;
+
+  if (pending.kind === "space") {
+    const beforeSpaces = new Set(Array.isArray(pending.beforeSpaces) ? pending.beforeSpaces : []);
+    for (const sp of spaceList ?? []) {
+      if (!sp?.id || beforeSpaces.has(sp.id)) continue;
+      const items = terminalsForSpace(sp, paneList, agentList);
+      if (items.length) {
+        return {
+          kind: "space",
+          slotTarget: pending.slotTarget ?? "add",
+          space: sp,
+          terminal: items[0].terminal,
+        };
+      }
+    }
+    return null;
+  }
+
+  const targetSpace = (spaceList ?? []).find((s) => s.id === pending.spaceId);
+  if (!targetSpace) return null;
+  const before = new Set(Array.isArray(pending.before) ? pending.before : []);
+  const items = terminalsForSpace(targetSpace, paneList, agentList);
+  const spawned = items.find((it) => it.terminal && !before.has(it.terminal));
+  if (!spawned) return null;
+  return {
+    kind: "tab",
+    slotIdx: Number(pending.slotIdx),
+    spaceId: targetSpace.id,
+    terminal: spawned.terminal,
+  };
+}
+
+/** Return true if any wall slot references a terminal that no longer exists in live spaces/panes/agents. */
+export function hasDeadSlotTerminal(slots, spaceList, paneList, agentList) {
+  if (!Array.isArray(slots) || !slots.length) return false;
+  const live = new Set();
+  for (const sp of spaceList ?? []) {
+    for (const it of terminalsForSpace(sp, paneList, agentList)) {
+      if (it.terminal) live.add(it.terminal);
+    }
+  }
+  return slots.some((s) => s?.terminal && !live.has(s.terminal));
 }

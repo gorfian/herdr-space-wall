@@ -4,7 +4,7 @@ See live terminals from several spaces at once. Click a tab to switch agents ins
 
 ![Four demo spaces with live status, agent names and a Cat Lounge](preview.png)
 
-The screenshot uses scripted demo terminals. The mod runs in Herdr's JavaScript runtime. It uses local icons and Herdr's layout, terminal metadata and shared state APIs. It sends no network requests, launches no programs and needs no account. Labels are visible to connected clients.
+The screenshot uses scripted demo terminals. The mod runs in Herdr's JavaScript runtime using local icons and Herdr's layout, tab, space, agent, terminal metadata and shared state APIs. It sends no network requests, runs no shell commands on its own and needs no account. Labels are visible to connected clients.
 
 ## Install
 
@@ -68,6 +68,8 @@ Use `$env:HC_TERMINAL_ID` instead in PowerShell. From another terminal substitut
 
 ## Using the wall
 
+- Click **+** at the end of a tile's tab strip (or run **Space Wall: New Tab in Focused Tile**) to open a new terminal or installed agent in that tile's live working directory, with `1`–`9` shortcuts and per-machine pills on merged tiles. The tile switches to the new tab automatically.
+- Manage tabs right inside each tile: double-click any tab pill to rename it, right-click for Herdr's native tab menu, or click **×** on the active tab pill to close it (the tile heals to the next live tab automatically). Use **+ New space** in the space picker to create and load a new space without leaving the wall.
 - Click **needs you** or **done** to cycle through agents. Click a space name to change the tile. **Agents** prioritizes spaces with agents and falls back to terminals when there are none. **All** also includes shell-only spaces.
 - **Merge** groups matching space names, including across peers. Machine badges distinguish hosts. The switch appears when names overlap.
 - **‹ ›** reorder cards, **★** promotes a Focus tile, **□** maximizes it, **⤢** returns to its pane, and **×** hides it. **=** resets split sizes. **Cats** hides or shows the companions.

@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -10,6 +10,13 @@
       "group": "Layout",
       "words": "tile spaces grid wall mission control",
       "about": "Toggle the full-window multi-space grid on or off (restores your exact layout and font size)"
+    },
+    {
+      "title": "Space Wall: New Tab in Focused Tile",
+      "command": "space-wall.new_tab",
+      "group": "Layout",
+      "words": "new tab terminal agent tile create space wall",
+      "about": "Open a new terminal or agent tab directly inside the focused Space Wall tile"
     },
     {
       "title": "Space Wall: Focus Mode (Hero + Side Stack)",
