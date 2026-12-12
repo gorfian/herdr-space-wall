@@ -87,4 +87,6 @@ Use `$env:HC_TERMINAL_ID` instead in PowerShell. From another terminal substitut
 
 Run `node --test mods/space-wall/grid.test.mjs` with Node 18+ and `herdr-app check mods/space-wall`. Node is only for tests.
 
-The layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods). Space Wall includes 24 original cat sprites. See the [MIT license](LICENSE).
+Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, in-tile tabs and 24 original pixel-art cat sprites), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview) and **Garrett** (independent review and cross-platform Linux verification).
+
+The layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods). See the [MIT license](LICENSE).
