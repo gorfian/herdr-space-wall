@@ -1,1 +1,11 @@
-{ "type": "module", "private": true }
+{
+  "type": "module",
+  "private": true,
+  "contributors": [
+    "Gale (design, Space Wall implementation, in-tile tabs, pixel-art cats)",
+    "Oren (deterministic release packager, security/privacy review, Linux QA, demo preview)",
+    "Garrett (independent review, cross-platform Linux verification)",
+    "Paul (gorfian — direction, testing, maintainer)",
+    "Víctor Falcón (upstream agent-wall layout swap and grid math)"
+  ]
+}

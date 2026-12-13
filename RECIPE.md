@@ -1,6 +1,6 @@
 # Space Wall
 
-A familiar Herdr workspace with a one-click Mission Control switch: click the 32 px cat button at the left of the tab strip (or press Ctrl+Shift+A) and the whole window turns into a resizable grid of live terminals — one card per space — with per-tile tab strips, an inline `+` launcher for new terminals and agents, cross-machine space merging and an optional pixel-art Cat Lounge across the bottom. Clicking Exit restores the normal sidebar, tabs, layout and font size with your focused terminal intact.
+A familiar Herdr workspace with a one-click Mission Control switch: click the 32 px cat button at the left of the tab strip (or press Ctrl+Shift+A) and the whole window turns into a resizable grid of live terminals — one card per space — with per-tile tab strips, an inline `+` launcher for new terminals and agents, cross-machine space merging and an optional pixel-art Cat Lounge across the bottom. Clicking Exit restores the normal sidebar, tabs, layout and font size with your focused terminal intact. Built with Paul (`gorfian`) by a multi-agent crew — Gale, Oren and Garrett — building on Víctor Falcón's `agent-wall`.
 
 ![Space Wall](preview.png)
 
@@ -50,3 +50,7 @@ A familiar Herdr workspace with a one-click Mission Control switch: click the 32
 5. Clicking a tile's space name opens the 440 × 500 Space Picker with unclipped title, subtitle, `+ New space`, `Reset wall` and close button; `+ New space` creates and loads a new space onto the wall.
 6. Setting `space-wall.name` and `space-wall.info` via `hc label` updates the tab pill, tooltip and Cat Lounge live (keeping explicit tab names intact) and clears cleanly; with a peered machine, `Merge` unifies matching space names with distinct machine groups.
 7. Clicking Exit restores the exact starting layout JSON, font size, terminal padding and focus, with zero `.error` files and `herdr-app status` clean.
+
+## Credits
+
+Designed and built by a multi-agent crew with Paul (`gorfian`): **Gale** (architecture, Space Wall implementation, in-tile tabs and 24 original pixel-art cat sprites), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview) and **Garrett** (independent review and cross-platform Linux verification). Layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods).
