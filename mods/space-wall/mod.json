@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -17,6 +17,41 @@
       "group": "Layout",
       "words": "new tab terminal agent tile create space wall",
       "about": "Open a new terminal or agent tab directly inside the focused Space Wall tile"
+    },
+    {
+      "title": "Space Wall: Arrange Tiles (Split / Move / Merge)",
+      "command": "space-wall.arrange",
+      "group": "Layout",
+      "words": "arrange custom split move merge resize layout editor space wall",
+      "about": "Open the visual Arrange canvas to split, move, resize, or merge Space Wall tiles"
+    },
+    {
+      "title": "Space Wall: Split Focused Tile Right",
+      "command": "space-wall.split_right",
+      "group": "Layout",
+      "words": "split right horizontal tile space wall",
+      "about": "Pick a space or tab to split to the right of the focused Space Wall tile"
+    },
+    {
+      "title": "Space Wall: Split Focused Tile Below",
+      "command": "space-wall.split_down",
+      "group": "Layout",
+      "words": "split down below vertical tile space wall",
+      "about": "Pick a space or tab to split below the focused Space Wall tile"
+    },
+    {
+      "title": "Space Wall: Undo Layout Change",
+      "command": "space-wall.undo",
+      "group": "Layout",
+      "words": "undo layout split move merge space wall",
+      "about": "Undo the last Space Wall split, move, merge, or resize change"
+    },
+    {
+      "title": "Space Wall: Redo Layout Change",
+      "command": "space-wall.redo",
+      "group": "Layout",
+      "words": "redo layout split move merge space wall",
+      "about": "Redo an undone Space Wall layout change"
     },
     {
       "title": "Space Wall: Focus Mode (Hero + Side Stack)",

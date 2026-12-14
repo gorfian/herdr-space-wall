@@ -75,12 +75,13 @@ Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the e
 
 ## Using the wall
 
+- **Arrange, split, move, resize & merge tiles:** Click **Arrange** in the toolbar (or run **Space Wall: Arrange Tiles**) to open the visual split-tree editor — click any tile for 4-edge **+** split buttons, click **Move tile** to dock it onto any edge of another tile, nudge splitters (`‹`/`›`, `▲`/`▼`), **Merge / remove** a tile so neighbors absorb its space, or hit **=** to equalize while keeping your custom split topology. You can also click **◫** on any tile header to split directly with another space or **another live tab/agent from the same space** (side-by-side!), and **↩** / **↪** undo or redo up to 30 layout changes.
 - Click **+** at the end of a tile's tab strip (or run **Space Wall: New Tab in Focused Tile**) to open a new Terminal or installed agent in that tile's live working directory, with `1`–`9` shortcuts and per-machine pills on merged tiles. The tile switches to the new tab automatically.
 - Manage tabs right inside each tile: double-click any tab pill to rename it, right-click for Herdr's native tab menu, or click **×** on the active tab pill to close it (the tile heals to the next live tab automatically). Use **+ New space** in the Space Picker to create and load a new space without leaving the wall.
 - Click **needs you** or **done** to cycle through agents. Click a space name to change or swap the tile. **Agents** prioritizes spaces with agents and falls back to terminals when there are none; **All** also includes shell-only spaces.
 - **Merge** unifies matching space names across peered machines into one tile with color-coded machine groups. The switch appears automatically when names overlap.
 - **‹ ›** reorder cards, **★** promotes a Focus tile, **□** maximizes it, **⤢** returns to its pane outside the wall and **×** hides it. Drag any divider to resize; **=** resets split sizes. **Cats** hides or shows the companions and Cat Lounge.
-- Search **Space Wall** in the palette for commands including current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate the wall and delegate to pane navigation outside it (none are bound by default).
+- Search **Space Wall** in the palette for commands including **Arrange Tiles**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically and delegate to pane navigation outside the wall (none are bound by default).
 
 ## Upgrade or remove
 

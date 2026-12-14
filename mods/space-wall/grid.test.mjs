@@ -1,15 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  MAX_SPLIT_DEPTH,
   applySpaceSwap,
   breedForColor,
   buildSpaceSlots,
+  buildSplitTreeFromSlots,
   catStateFor,
   clampFontSize,
   columnsFor,
+  computeTreeRects,
   cycleAttention,
   densityMaxTiles,
+  equalizeSplitTree,
   extractNodeWeights,
+  findLeafBySlotKey,
   findSpawnedTerminal,
   formatElapsed,
   groupItemsByMachine,
@@ -18,24 +23,33 @@ import {
   groupUrgentStatus,
   hasDeadSlotTerminal,
   hasMergeableSpaces,
+  insertLeafInTree,
   isDarkHex,
   labelTab,
+  listTreeLeaves,
   machineColorHex,
   machineLabel,
   maxJsonDepth,
+  moveLeafInTree,
   moveSlot,
   normalizeDensity,
   pickSpaceTerminals,
   promoteToHero,
   reconcileSlots,
+  reconcileSplitTree,
+  removeLeafInTree,
   removeSlot,
+  resizeTreePair,
   rowSizes,
   slotOwnsSpace,
+  splitTreeDepth,
   switchCardTerminal,
+  syncTreeWeights,
   terminalSlot,
   terminalsForGroup,
   terminalsForSpace,
   toggleMaximizeKey,
+  treeNavTarget,
   wallLabels,
   wallNavTarget,
 } from "./grid.js";
@@ -453,4 +467,142 @@ test("hasDeadSlotTerminal flags slots whose active terminal closed", () => {
   const panes = [{ pane: "p1", tab: "tb1", terminal: "t1" }];
   assert.equal(hasDeadSlotTerminal([{ spaceId: "sp-1", terminal: "t1" }], spaces, panes, []), false);
   assert.equal(hasDeadSlotTerminal([{ spaceId: "sp-1", terminal: "t-closed" }], spaces, panes, []), true);
+});
+
+test("split tree builds presets, splits on any edge, flattens same-direction runs, and collapses on remove", () => {
+  const slots = [
+    { key: "name:a", spaceId: "sp-a", terminal: "t1" },
+    { key: "name:b", spaceId: "sp-b", terminal: "t2" },
+    { key: "name:c", spaceId: "sp-c", terminal: "t3" },
+  ];
+  const focus = buildSplitTreeFromSlots(slots, { density: "focus" });
+  assert.equal(focus.kind, "run");
+  assert.equal(focus.dir, "row");
+  assert.equal(focus.children.length, 2);
+  assert.equal(focus.children[0].slotKey, "name:a");
+  assert.equal(focus.children[1].dir, "column");
+  assert.equal(splitTreeDepth(focus), 2);
+
+  // Splitting 'name:b' vertically below appends inside the existing right column without deepening!
+  const bLeaf = findLeafBySlotKey(focus, "name:b");
+  const splitBelow = insertLeafInTree(focus, bLeaf.id, "bottom", "name:d");
+  assert.equal(splitBelow.ok, true);
+  assert.equal(splitTreeDepth(splitBelow.tree), 2);
+  assert.equal(splitBelow.tree.children[1].children.length, 3);
+  assert.deepEqual(
+    listTreeLeaves(splitBelow.tree).map((l) => l.slotKey),
+    ["name:a", "name:b", "name:d", "name:c"],
+  );
+
+  // Removing 'name:d' and 'name:c' collapses the right column back to a single leaf beside hero!
+  const dLeaf = findLeafBySlotKey(splitBelow.tree, "name:d");
+  const r1 = removeLeafInTree(splitBelow.tree, dLeaf.id);
+  assert.equal(r1.ok, true);
+  const cLeaf = findLeafBySlotKey(r1.tree, "name:c");
+  const r2 = removeLeafInTree(r1.tree, cLeaf.id);
+  assert.equal(r2.ok, true);
+  assert.equal(splitTreeDepth(r2.tree), 1);
+  assert.equal(r2.tree.dir, "row");
+  assert.deepEqual(
+    listTreeLeaves(r2.tree).map((l) => l.slotKey),
+    ["name:a", "name:b"],
+  );
+  // Cannot remove the last remaining tile
+  const onlyOne = removeLeafInTree(r2.tree, r2.tree.children[0].id);
+  assert.equal(onlyOne.ok, true);
+  assert.equal(removeLeafInTree(onlyOne.tree, onlyOne.tree.id).ok, false);
+});
+
+test("split tree move, resize, equalize, weight sync, and depth guard behave cleanly", () => {
+  const slots = [
+    { key: "a", spaceId: "a", terminal: "t1" },
+    { key: "b", spaceId: "b", terminal: "t2" },
+    { key: "c", spaceId: "c", terminal: "t3" },
+  ];
+  let tree = buildSplitTreeFromSlots(slots, { density: "focus" });
+  const aLeaf = findLeafBySlotKey(tree, "a");
+  const cLeaf = findLeafBySlotKey(tree, "c");
+
+  // Move 'c' to top of 'a' -> collapses right column to single 'b' leaf and wraps [c, a] vertically on left!
+  const moved = moveLeafInTree(tree, cLeaf.id, aLeaf.id, "top");
+  assert.equal(moved.ok, true);
+  assert.equal(moved.tree.dir, "row");
+  assert.equal(moved.tree.children[0].dir, "column");
+  assert.equal(moved.tree.children[1].slotKey, "b");
+
+  // Resize root row pair and clamp floor
+  const resized = resizeTreePair(moved.tree, moved.tree.id, 0, 150);
+  assert.equal(resized.ok, true);
+  assert.ok(resized.tree.children[0].weight > moved.tree.children[0].weight);
+
+  // Equalize resets weights back to 500/500 while preserving custom topology
+  const eq = equalizeSplitTree(resized.tree);
+  assert.equal(eq.children[0].weight, 500);
+  assert.equal(eq.children[1].weight, 500);
+  assert.equal(eq.children[0].dir, "column");
+
+  // Live Herdr weight sync updates tree weights from layout() map
+  const synced = syncTreeWeights(eq, {
+    [`space-wall-run-${eq.children[0].id}`]: 3,
+    [`space-wall-leaf-${eq.children[1].id}`]: 1,
+  });
+  assert.equal(synced.children[0].weight, 750);
+  assert.equal(synced.children[1].weight, 250);
+
+  // Depth guard prevents exceeding MAX_SPLIT_DEPTH (3 nested runs -> Herdr JSON depth <= 15)
+  const d3 = insertLeafInTree(eq, findLeafBySlotKey(eq, "c").id, "right", "d");
+  assert.equal(d3.ok, true);
+  assert.equal(splitTreeDepth(d3.tree), MAX_SPLIT_DEPTH);
+  const d4 = insertLeafInTree(d3.tree, findLeafBySlotKey(d3.tree, "d").id, "bottom", "e");
+  assert.equal(d4.ok, false);
+  assert.equal(d4.reason, "depth");
+});
+
+test("split tree 2D geometric navigation and perTerminal same-space split reconciliation work", () => {
+  const slots = [
+    { key: "a", spaceId: "a", terminal: "t1" },
+    { key: "b", spaceId: "b", terminal: "t2" },
+    { key: "c", spaceId: "c", terminal: "t3" },
+  ];
+  const focus = buildSplitTreeFromSlots(slots, { density: "focus" });
+  const { leaves, splitters } = computeTreeRects(focus, 0, 0, 1000, 1000);
+  assert.equal(leaves.length, 3);
+  assert.equal(splitters.length, 2);
+  assert.equal(treeNavTarget("right", "a", focus), "b");
+  assert.equal(treeNavTarget("down", "b", focus), "c");
+  assert.equal(treeNavTarget("up", "c", focus), "b");
+  assert.equal(treeNavTarget("left", "c", focus), "a");
+  assert.equal(treeNavTarget("left", "a", focus), null);
+
+  // Reconcile drops missing leaf and appends new slot cleanly
+  const rec = reconcileSplitTree(focus, [
+    { key: "a", spaceId: "a", terminal: "t1" },
+    { key: "c", spaceId: "c", terminal: "t3" },
+    { key: "d", spaceId: "d", terminal: "t4" },
+  ]);
+  assert.deepEqual(
+    listTreeLeaves(rec).map((l) => l.slotKey),
+    ["a", "c", "d"],
+  );
+
+  // perTerminal same-space split survives reconcileSlots alongside its parent space slot
+  const spaces = [{ id: "sp-1", name: "Suite", tabs: [{ id: "tb1", index: 1, name: "1" }, { id: "tb2", index: 2, name: "2" }] }];
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "t2" },
+  ];
+  const kept = reconcileSlots(
+    [
+      { key: "name:suite", name: "Suite", spaceId: "sp-1", spaceIds: ["sp-1"], terminal: "t1" },
+      { key: "term:t2", name: "Suite", spaceId: "sp-1", spaceIds: ["sp-1"], terminal: "t2", perTerminal: true },
+    ],
+    spaces,
+    panes,
+    [],
+    { mergeByName: true },
+  );
+  assert.equal(kept.length, 2);
+  assert.equal(kept[0].terminal, "t1");
+  assert.equal(kept[1].terminal, "t2");
+  assert.equal(kept[1].perTerminal, true);
 });

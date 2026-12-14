@@ -430,8 +430,27 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
   const groupByKey = new Map(groups.map((g) => [g.key, g]));
   const result = [];
   const seenKeys = new Set();
+  const seenTerms = new Set();
 
   for (const slot of slots ?? []) {
+    if (slot?.perTerminal && slot.terminal) {
+      if (seenTerms.has(slot.terminal)) continue;
+      const grp = groups.find((g) => g.spaceIds.some((id) => slotOwnsSpace(slot, id)));
+      const items = grp ? terminalsForGroup(grp.spaces, paneList, agentList) : [];
+      const liveItem = items.find((i) => i.terminal === slot.terminal);
+      if (!grp || !liveItem) continue;
+      seenTerms.add(slot.terminal);
+      result.push({
+        key: `term:${slot.terminal}`,
+        name: grp.name,
+        spaceId: liveItem.spaceId ?? grp.spaceIds[0],
+        spaceIds: grp.spaceIds,
+        terminal: slot.terminal,
+        perTerminal: true,
+      });
+      continue;
+    }
+
     const slotKey = slot.key ?? slot.spaceId;
     const grp =
       groupByKey.get(slotKey) ??
@@ -447,6 +466,7 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
     if (!liveTerm) continue;
 
     seenKeys.add(grp.key);
+    seenTerms.add(liveTerm);
     const nextSlot = { spaceId: grp.spaceIds[0], terminal: liveTerm };
     if (mergeByName || grp.spaceIds.length > 1) {
       nextSlot.key = grp.key;
@@ -730,4 +750,501 @@ export function hasDeadSlotTerminal(slots, spaceList, paneList, agentList) {
     }
   }
   return slots.some((s) => s?.terminal && !live.has(s.terminal));
+}
+
+// ============================================================================
+// Arbitrary N-ary H/V Split Tree (split / move / merge / resize / 2D nav)
+// ============================================================================
+
+export const SPLIT_UNIT = 1000;
+export const MAX_SPLIT_DEPTH = 3; // keeps Herdr layout.set JSON depth <= 15 (strictly < 16)
+export const MAX_WALL_TILES = 12;
+
+export function slotKeyOf(slot) {
+  return slot?.key ?? slot?.spaceId ?? null;
+}
+
+export function cloneSplitTree(node) {
+  if (!node || typeof node !== "object") return null;
+  if (node.kind === "run") {
+    return {
+      kind: "run",
+      id: String(node.id),
+      dir: node.dir === "row" ? "row" : "column",
+      weight: typeof node.weight === "number" && node.weight > 0 ? node.weight : SPLIT_UNIT,
+      children: (node.children ?? []).map(cloneSplitTree).filter(Boolean),
+    };
+  }
+  if (node.kind === "leaf") {
+    return {
+      kind: "leaf",
+      id: String(node.id),
+      slotKey: String(node.slotKey),
+      weight: typeof node.weight === "number" && node.weight > 0 ? node.weight : SPLIT_UNIT,
+    };
+  }
+  return null;
+}
+
+function collectSplitIds(node, out = new Set()) {
+  if (!node) return out;
+  if (node.id) out.add(String(node.id));
+  if (node.kind === "run") {
+    for (const ch of node.children ?? []) collectSplitIds(ch, out);
+  }
+  return out;
+}
+
+export function nextSplitId(tree, prefix = "n") {
+  const used = collectSplitIds(tree);
+  let i = 1;
+  while (used.has(`${prefix}${i}`)) i++;
+  return `${prefix}${i}`;
+}
+
+export function makeSplitRun(dir, children, weight = SPLIT_UNIT, id = "r1") {
+  return {
+    kind: "run",
+    id: String(id),
+    dir: dir === "row" ? "row" : "column",
+    weight: typeof weight === "number" && weight > 0 ? weight : SPLIT_UNIT,
+    children: children ?? [],
+  };
+}
+
+export function makeSplitLeaf(slotKey, weight = SPLIT_UNIT, id = "l1") {
+  return {
+    kind: "leaf",
+    id: String(id),
+    slotKey: String(slotKey),
+    weight: typeof weight === "number" && weight > 0 ? weight : SPLIT_UNIT,
+  };
+}
+
+export function splitTreeDepth(node) {
+  if (!node) return 0;
+  if (node.kind !== "run") return 0;
+  let maxChild = 0;
+  for (const ch of node.children ?? []) {
+    const d = splitTreeDepth(ch);
+    if (d > maxChild) maxChild = d;
+  }
+  return 1 + maxChild;
+}
+
+export function listTreeLeaves(node, out = []) {
+  if (!node) return out;
+  if (node.kind === "leaf") {
+    out.push(node);
+    return out;
+  }
+  if (node.kind === "run") {
+    for (const ch of node.children ?? []) listTreeLeaves(ch, out);
+  }
+  return out;
+}
+
+export function findSplitNode(node, id, parent = null) {
+  if (!node) return null;
+  if (node.id === id) return { node, parent, index: parent ? parent.children.indexOf(node) : -1 };
+  if (node.kind === "run") {
+    for (const ch of node.children ?? []) {
+      const hit = findSplitNode(ch, id, node);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function findLeafBySlotKey(node, slotKey) {
+  if (!node) return null;
+  if (node.kind === "leaf") return node.slotKey === slotKey ? node : null;
+  if (node.kind === "run") {
+    for (const ch of node.children ?? []) {
+      const hit = findLeafBySlotKey(ch, slotKey);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function normalizeRunWeights(run) {
+  const n = run.children.length;
+  if (!n) return;
+  const total = run.children.reduce((acc, ch) => acc + (ch.weight > 0 ? ch.weight : 0), 0);
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    let v = total <= 0 ? Math.round(SPLIT_UNIT / n) : Math.round((run.children[i].weight / total) * SPLIT_UNIT);
+    if (i === n - 1) v = SPLIT_UNIT - acc;
+    run.children[i].weight = Math.max(1, v);
+    acc += run.children[i].weight;
+  }
+}
+
+export function normalizeSplitTree(node) {
+  if (!node) return null;
+  if (node.kind !== "run") return node;
+  normalizeRunWeights(node);
+  for (const ch of node.children) normalizeSplitTree(ch);
+  return node;
+}
+
+/**
+ * Collapse empty runs, unwrap 1-child runs (preserving weight), and flatten
+ * nested same-direction runs (scaling child weights proportionally into the
+ * parent run's share so nothing jumps visually and nesting stays shallow).
+ */
+export function collapseSplitTree(node) {
+  if (!node) return null;
+  if (node.kind === "leaf") return node;
+  const collapsed = [];
+  for (const ch of node.children ?? []) {
+    const c = collapseSplitTree(ch);
+    if (!c) continue;
+    if (c.kind === "run" && c.dir === node.dir) {
+      const innerTotal = c.children.reduce((acc, g) => acc + (g.weight > 0 ? g.weight : 1), 0) || 1;
+      for (const g of c.children) {
+        const share = ((g.weight > 0 ? g.weight : 1) / innerTotal) * (c.weight > 0 ? c.weight : SPLIT_UNIT);
+        collapsed.push({ ...g, weight: Math.max(1, share) });
+      }
+    } else {
+      collapsed.push(c);
+    }
+  }
+  if (collapsed.length === 0) return null;
+  if (collapsed.length === 1) {
+    return { ...collapsed[0], weight: node.weight };
+  }
+  return { ...node, children: collapsed };
+}
+
+/** Build the canonical H/V split tree for a preset (`auto`, `2x2`, `3x2`, `focus`). */
+export function buildSplitTreeFromSlots(slots, { density = "auto", size = null } = {}) {
+  if (!Array.isArray(slots) || !slots.length) return null;
+  const leaves = slots.map((s, i) => makeSplitLeaf(slotKeyOf(s), SPLIT_UNIT, `l${i + 1}`));
+  if (leaves.length === 1) return leaves[0];
+
+  if (density === "focus") {
+    const hero = { ...leaves[0], weight: 623 };
+    const sideLeaves = leaves.slice(1).map((l) => ({ ...l, weight: Math.round(SPLIT_UNIT / (leaves.length - 1)) }));
+    const right =
+      sideLeaves.length === 1
+        ? { ...sideLeaves[0], weight: 377 }
+        : makeSplitRun("column", sideLeaves, 377, "r2");
+    return normalizeSplitTree(collapseSplitTree(makeSplitRun("row", [hero, right], SPLIT_UNIT, "r1")));
+  }
+
+  const maxCols = density === "2x2" ? 2 : 3;
+  const cols = columnsFor(leaves.length, size, maxCols);
+  const sizes = rowSizes(leaves.length, cols);
+  let cursor = 0;
+  let runSeq = 2;
+  const rows = sizes.map((count) => {
+    const slice = leaves.slice(cursor, (cursor += count));
+    if (slice.length === 1) return { ...slice[0], weight: SPLIT_UNIT };
+    return makeSplitRun("row", slice, SPLIT_UNIT, `r${runSeq++}`);
+  });
+  const root = rows.length === 1 ? rows[0] : makeSplitRun("column", rows, SPLIT_UNIT, "r1");
+  return normalizeSplitTree(collapseSplitTree(root));
+}
+
+function attachInPlace(root, nodeObj, targetLeafId, side) {
+  const wantDir = side === "left" || side === "right" ? "row" : "column";
+  const before = side === "left" || side === "top";
+  if (!root) return nodeObj;
+
+  const hit = targetLeafId ? findSplitNode(root, targetLeafId) : null;
+  if (!hit) {
+    if (root.kind === "run" && root.dir === wantDir) {
+      const avg = Math.max(1, Math.round(SPLIT_UNIT / (root.children.length + 1)));
+      const child = { ...nodeObj, weight: avg };
+      if (before) root.children.unshift(child);
+      else root.children.push(child);
+      return root;
+    }
+    const runId = nextSplitId(root, "r");
+    const a = { ...nodeObj, weight: 500 };
+    const b = { ...root, weight: 500 };
+    return makeSplitRun(wantDir, before ? [a, b] : [b, a], SPLIT_UNIT, runId);
+  }
+
+  const { node: target, parent, index } = hit;
+  if (parent && parent.dir === wantDir) {
+    // Split target's own share cleanly in half so unrelated siblings keep their exact sizes
+    const orig = target.weight > 0 ? target.weight : Math.round(SPLIT_UNIT / parent.children.length);
+    const half = Math.max(1, Math.round(orig / 2));
+    target.weight = Math.max(1, orig - half);
+    const inserted = { ...nodeObj, weight: half };
+    parent.children.splice(before ? index : index + 1, 0, inserted);
+    return root;
+  }
+
+  const runId = nextSplitId(root, "r");
+  const inserted = { ...nodeObj, weight: 500 };
+  const existing = { ...target, weight: 500 };
+  const wrapped = makeSplitRun(wantDir, before ? [inserted, existing] : [existing, inserted], target.weight, runId);
+  if (!parent) return wrapped;
+  parent.children[index] = wrapped;
+  return root;
+}
+
+/** Insert a new tile leaf onto `left` | `right` | `top` | `bottom` of `targetLeafId`. */
+export function insertLeafInTree(tree, targetLeafId, side, newSlotKey) {
+  if (!["left", "right", "top", "bottom"].includes(side)) return { ok: false, reason: "side" };
+  if (listTreeLeaves(tree).length >= MAX_WALL_TILES) return { ok: false, reason: "limit" };
+  const copy = cloneSplitTree(tree);
+  const leafId = nextSplitId(copy, "l");
+  const leaf = makeSplitLeaf(newSlotKey, SPLIT_UNIT, leafId);
+  const attached = attachInPlace(copy, leaf, targetLeafId, side);
+  const next = normalizeSplitTree(collapseSplitTree(attached));
+  if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) {
+    return { ok: false, reason: "depth" };
+  }
+  return { ok: true, tree: next, leafId };
+}
+
+/** Move `fromLeafId` onto `left` | `right` | `top` | `bottom` of `targetLeafId` (collapsing its old slot). */
+export function moveLeafInTree(tree, fromLeafId, targetLeafId, side) {
+  if (!["left", "right", "top", "bottom"].includes(side)) return { ok: false, reason: "side" };
+  if (!fromLeafId || !targetLeafId || fromLeafId === targetLeafId) return { ok: false, reason: "noop" };
+  const copy = cloneSplitTree(tree);
+  const srcHit = findSplitNode(copy, fromLeafId);
+  const dstHit = findSplitNode(copy, targetLeafId);
+  if (!srcHit || srcHit.node.kind !== "leaf" || !dstHit || dstHit.node.kind !== "leaf") {
+    return { ok: false, reason: "missing" };
+  }
+  const movedLeaf = srcHit.node;
+  let detached;
+  if (!srcHit.parent) {
+    return { ok: false, reason: "single" };
+  }
+  srcHit.parent.children.splice(srcHit.index, 1);
+  detached = collapseSplitTree(copy);
+  const attached = attachInPlace(detached, movedLeaf, targetLeafId, side);
+  const next = normalizeSplitTree(collapseSplitTree(attached));
+  if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) {
+    return { ok: false, reason: "depth" };
+  }
+  return { ok: true, tree: next };
+}
+
+/** Remove `leafId` and collapse its parent run so neighboring tiles seamlessly expand (merge). */
+export function removeLeafInTree(tree, leafId) {
+  const leaves = listTreeLeaves(tree);
+  if (leaves.length <= 1) return { ok: false, reason: "last" };
+  const copy = cloneSplitTree(tree);
+  const hit = findSplitNode(copy, leafId);
+  if (!hit || hit.node.kind !== "leaf" || !hit.parent) return { ok: false, reason: "missing" };
+  hit.parent.children.splice(hit.index, 1);
+  const next = normalizeSplitTree(collapseSplitTree(copy));
+  return { ok: true, tree: next };
+}
+
+/** Resize adjacent siblings `children[index]` and `children[index + 1]` inside `runId`. */
+export function resizeTreePair(tree, runId, index, deltaUnits, minRatio = 0.14) {
+  const copy = cloneSplitTree(tree);
+  const hit = findSplitNode(copy, runId);
+  if (!hit || hit.node.kind !== "run") return { ok: false, reason: "missing" };
+  const run = hit.node;
+  if (!Number.isInteger(index) || index < 0 || index + 1 >= run.children.length) {
+    return { ok: false, reason: "index" };
+  }
+  const a = run.children[index];
+  const b = run.children[index + 1];
+  const pairTotal = a.weight + b.weight;
+  const floor = Math.max(1, Math.round(pairTotal * minRatio));
+  const clamped = Math.max(floor - a.weight, Math.min(b.weight - floor, Math.round(deltaUnits)));
+  if (clamped === 0) return { ok: false, reason: "clamped" };
+  a.weight += clamped;
+  b.weight -= clamped;
+  return { ok: true, tree: normalizeSplitTree(copy) };
+}
+
+/** Reset every run's children back to equal weights while keeping the custom split topology intact. */
+export function equalizeSplitTree(tree) {
+  const copy = cloneSplitTree(tree);
+  const walk = (n) => {
+    if (!n) return;
+    n.weight = SPLIT_UNIT;
+    if (n.kind === "run") {
+      for (const ch of n.children) walk(ch);
+    }
+  };
+  walk(copy);
+  return normalizeSplitTree(copy);
+}
+
+/** Sync live Herdr dragged weights (`extractNodeWeights(layout())`) back into the split tree. */
+export function syncTreeWeights(tree, nodeWeights, idPrefix = "space-wall") {
+  if (!tree || !nodeWeights || typeof nodeWeights !== "object") return tree;
+  const copy = cloneSplitTree(tree);
+  const walk = (n) => {
+    if (!n) return;
+    const key = n.kind === "run" ? `${idPrefix}-run-${n.id}` : `${idPrefix}-leaf-${n.id}`;
+    const w = nodeWeights[key];
+    if (typeof w === "number" && Number.isFinite(w) && w > 0) {
+      n.weight = w * SPLIT_UNIT;
+    }
+    if (n.kind === "run") {
+      for (const ch of n.children) walk(ch);
+    }
+  };
+  walk(copy);
+  return normalizeSplitTree(copy);
+}
+
+/** Reconcile a split tree against the latest reconciled `slots` list, preserving custom topology. */
+export function reconcileSplitTree(tree, slots, { density = "auto", size = null } = {}) {
+  if (!Array.isArray(slots) || !slots.length) return null;
+  if (!tree) return buildSplitTreeFromSlots(slots, { density, size });
+
+  const validKeys = new Set(slots.map(slotKeyOf));
+  const seenKeys = new Set();
+
+  const prune = (n) => {
+    if (!n) return null;
+    if (n.kind === "leaf") {
+      if (!validKeys.has(n.slotKey) || seenKeys.has(n.slotKey)) return null;
+      seenKeys.add(n.slotKey);
+      return { ...n };
+    }
+    if (n.kind === "run") {
+      const kept = (n.children ?? []).map(prune).filter(Boolean);
+      if (!kept.length) return null;
+      return { ...n, children: kept };
+    }
+    return null;
+  };
+
+  let next = collapseSplitTree(prune(cloneSplitTree(tree)));
+  for (const slot of slots) {
+    const k = slotKeyOf(slot);
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    if (!next) {
+      next = makeSplitLeaf(k, SPLIT_UNIT, "l1");
+    } else {
+      const leaves = listTreeLeaves(next);
+      const anchor = leaves[leaves.length - 1]?.id ?? null;
+      const inserted = insertLeafInTree(next, anchor, "right", k);
+      next = inserted.ok ? inserted.tree : next;
+    }
+  }
+  return next ? normalizeSplitTree(next) : buildSplitTreeFromSlots(slots, { density, size });
+}
+
+/**
+ * Compute exact 2D bounding rectangles for all leaves and internal splitters
+ * in an arbitrary nested H/V split tree.
+ */
+export function computeTreeRects(tree, x = 0, y = 0, w = 1, h = 1) {
+  const leaves = [];
+  const splitters = [];
+  const walk = (n, rx, ry, rw, rh) => {
+    if (!n) return;
+    if (n.kind === "leaf") {
+      leaves.push({ id: n.id, slotKey: n.slotKey, x: rx, y: ry, w: rw, h: rh, weight: n.weight });
+      return;
+    }
+    const ch = n.children ?? [];
+    if (!ch.length) return;
+    const total = ch.reduce((acc, c) => acc + (c.weight > 0 ? c.weight : 1), 0) || 1;
+    let offset = 0;
+    for (let i = 0; i < ch.length; i++) {
+      const cw = ch[i].weight > 0 ? ch[i].weight : 1;
+      const frac = cw / total;
+      if (n.dir === "row") {
+        const segW = i === ch.length - 1 ? rw - offset : rw * frac;
+        walk(ch[i], rx + offset, ry, segW, rh);
+        if (i < ch.length - 1) {
+          splitters.push({
+            runId: n.id,
+            dir: "row",
+            index: i,
+            x: rx + offset + segW,
+            y: ry,
+            w: 0,
+            h: rh,
+            aWeight: cw,
+            bWeight: ch[i + 1].weight > 0 ? ch[i + 1].weight : 1,
+            totalWeight: total,
+          });
+        }
+        offset += segW;
+      } else {
+        const segH = i === ch.length - 1 ? rh - offset : rh * frac;
+        walk(ch[i], rx, ry + offset, rw, segH);
+        if (i < ch.length - 1) {
+          splitters.push({
+            runId: n.id,
+            dir: "column",
+            index: i,
+            x: rx,
+            y: ry + offset + segH,
+            w: rw,
+            h: 0,
+            aWeight: cw,
+            bWeight: ch[i + 1].weight > 0 ? ch[i + 1].weight : 1,
+            totalWeight: total,
+          });
+        }
+        offset += segH;
+      }
+    }
+  };
+  walk(tree, x, y, w, h);
+  return { leaves, splitters };
+}
+
+/**
+ * 2D geometric directional navigation across any arbitrary nested H/V split tree.
+ * Picks the adjacent tile in `direction` with the tightest edge gap and best center alignment.
+ */
+export function treeNavTarget(direction, currentSlotKey, tree) {
+  if (!tree || !currentSlotKey) return null;
+  const { leaves } = computeTreeRects(tree, 0, 0, 1000, 1000);
+  const cur = leaves.find((l) => l.slotKey === currentSlotKey);
+  if (!cur) return null;
+  const curCx = cur.x + cur.w / 2;
+  const curCy = cur.y + cur.h / 2;
+  const eps = 2;
+
+  let best = null;
+  let bestScore = Infinity;
+  for (const cand of leaves) {
+    if (cand.slotKey === currentSlotKey) continue;
+    let gap;
+    let overlap;
+    let perpDist;
+    if (direction === "right") {
+      if (cand.x < cur.x + cur.w - eps) continue;
+      gap = Math.max(0, cand.x - (cur.x + cur.w));
+      overlap = Math.min(cur.y + cur.h, cand.y + cand.h) - Math.max(cur.y, cand.y);
+      perpDist = Math.abs(cand.y + cand.h / 2 - curCy);
+    } else if (direction === "left") {
+      if (cand.x + cand.w > cur.x + eps) continue;
+      gap = Math.max(0, cur.x - (cand.x + cand.w));
+      overlap = Math.min(cur.y + cur.h, cand.y + cand.h) - Math.max(cur.y, cand.y);
+      perpDist = Math.abs(cand.y + cand.h / 2 - curCy);
+    } else if (direction === "down") {
+      if (cand.y < cur.y + cur.h - eps) continue;
+      gap = Math.max(0, cand.y - (cur.y + cur.h));
+      overlap = Math.min(cur.x + cur.w, cand.x + cand.w) - Math.max(cur.x, cand.x);
+      perpDist = Math.abs(cand.x + cand.w / 2 - curCx);
+    } else if (direction === "up") {
+      if (cand.y + cand.h > cur.y + eps) continue;
+      gap = Math.max(0, cur.y - (cand.y + cand.h));
+      overlap = Math.min(cur.x + cur.w, cand.x + cand.w) - Math.max(cur.x, cand.x);
+      perpDist = Math.abs(cand.x + cand.w / 2 - curCx);
+    } else {
+      continue;
+    }
+    if (overlap <= eps) continue;
+    const score = gap * 100 + perpDist;
+    if (score < bestScore) {
+      bestScore = score;
+      best = cand.slotKey;
+    }
+  }
+  return best;
 }
