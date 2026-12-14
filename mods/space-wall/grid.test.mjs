@@ -23,26 +23,33 @@ import {
   groupUrgentStatus,
   hasDeadSlotTerminal,
   hasMergeableSpaces,
+  insertLeafAtOuterEdge,
+  insertLeafAtSeam,
   insertLeafInTree,
   isDarkHex,
   labelTab,
   listTreeLeaves,
   machineColorHex,
   machineLabel,
+  makeEmptySlot,
   maxJsonDepth,
+  mergeSeamBranch,
   moveLeafInTree,
   moveSlot,
   normalizeDensity,
+  pickOuterPlusHostSeams,
   pickSpaceTerminals,
   promoteToHero,
   reconcileSlots,
   reconcileSplitTree,
   removeLeafInTree,
   removeSlot,
+  replaceLeafSlotKey,
   resizeTreePair,
   rowSizes,
   slotOwnsSpace,
   splitTreeDepth,
+  swapRunSiblings,
   switchCardTerminal,
   syncTreeWeights,
   terminalSlot,
@@ -605,4 +612,156 @@ test("split tree 2D geometric navigation and perTerminal same-space split reconc
   assert.equal(kept[0].terminal, "t1");
   assert.equal(kept[1].terminal, "t2");
   assert.equal(kept[1].perTerminal, true);
+});
+
+test("empty placeholder tiles survive reconcileSlots, restore exact donor weight on cancel, and support seam ops", () => {
+  // Empty slots survive reconcileSlots and never trigger hasDeadSlotTerminal
+  const spaces = [{ id: "sp-a", name: "a", tabs: [{ id: "tb1", index: 1, name: "1" }] }];
+  const panes = [{ pane: "p1", tab: "tb1", terminal: "t1" }];
+  const empty = makeEmptySlot([{ key: "name:a" }], { donorKey: "name:a" });
+  assert.equal(empty.key, "empty:e1");
+  const rec = reconcileSlots([{ key: "name:a", spaceId: "sp-a", terminal: "t1" }, empty], spaces, panes, [], { mergeByName: true });
+  assert.equal(rec.length, 2);
+  assert.equal(rec[1].empty, true);
+  assert.equal(rec[1].donorKey, "name:a");
+  assert.equal(hasDeadSlotTerminal(rec, spaces, panes, []), false);
+
+  // Olaf's donor-weight invariant: 40 | 30 | 30 -> split 40 -> 20 | blank 20 | 30 | 30 -> cancel -> exact 40 | 30 | 30!
+  let row3 = {
+    kind: "run",
+    id: "r1",
+    dir: "row",
+    weight: 1000,
+    children: [
+      { kind: "leaf", id: "l1", slotKey: "a", weight: 400 },
+      { kind: "leaf", id: "l2", slotKey: "b", weight: 300 },
+      { kind: "leaf", id: "l3", slotKey: "c", weight: 300 },
+    ],
+  };
+  const splitA = insertLeafInTree(row3, "l1", "right", "empty:e1");
+  assert.equal(splitA.ok, true);
+  assert.deepEqual(
+    splitA.tree.children.map((c) => [c.slotKey, c.weight]),
+    [
+      ["a", 200],
+      ["empty:e1", 200],
+      ["b", 300],
+      ["c", 300],
+    ],
+  );
+  const canceled = removeLeafInTree(splitA.tree, splitA.leafId, { donorKey: "a" });
+  assert.equal(canceled.ok, true);
+  assert.deepEqual(
+    canceled.tree.children.map((c) => [c.slotKey, c.weight]),
+    [
+      ["a", 400],
+      ["b", 300],
+      ["c", 300],
+    ],
+  );
+
+  // Seam insert between a and b leaves sibling c untouched (300 stays 300!)
+  const atSeam = insertLeafAtSeam(row3, "r1", 0, "empty:e2");
+  assert.equal(atSeam.ok, true);
+  assert.equal(atSeam.tree.children[3].slotKey, "c");
+  assert.equal(atSeam.tree.children[3].weight, 300);
+
+  // Swap siblings across a seam
+  const swapped = swapRunSiblings(row3, "r1", 0);
+  assert.equal(swapped.ok, true);
+  assert.deepEqual(
+    swapped.tree.children.map((c) => c.slotKey),
+    ["b", "a", "c"],
+  );
+
+  // Merge seam branch preserves sub-run internal structure and hands dropped weight to survivor
+  const focus = buildSplitTreeFromSlots(
+    [
+      { key: "a", spaceId: "a", terminal: "t1" },
+      { key: "b", spaceId: "b", terminal: "t2" },
+      { key: "c", spaceId: "c", terminal: "t3" },
+    ],
+    { density: "focus" },
+  );
+  const keepRight = mergeSeamBranch(focus, focus.id, 0, "b");
+  assert.equal(keepRight.ok, true);
+  assert.deepEqual(keepRight.removedSlotKeys, ["a"]);
+  assert.equal(keepRight.tree.dir, "column");
+  assert.deepEqual(
+    listTreeLeaves(keepRight.tree).map((l) => l.slotKey),
+    ["b", "c"],
+  );
+
+  // Outer edge append + fill leaf in place
+  const outer = insertLeafAtOuterEdge(focus, "bottom", "empty:e3");
+  assert.equal(outer.ok, true);
+  assert.equal(outer.tree.dir, "column");
+  const filled = replaceLeafSlotKey(outer.tree, outer.leafId, "d");
+  assert.equal(filled.ok, true);
+  assert.equal(findLeafBySlotKey(filled.tree, "d")?.id, outer.leafId);
+
+  // 2x2 -> 2x2|1x1 (outer right) -> 2x2|2x1 (split empty below) -> merge back to 2x2|1x1, all <= MAX_SPLIT_DEPTH!
+  const grid2x2 = buildSplitTreeFromSlots(
+    [
+      { key: "a", spaceId: "a", terminal: "t1" },
+      { key: "b", spaceId: "b", terminal: "t2" },
+      { key: "c", spaceId: "c", terminal: "t3" },
+      { key: "d", spaceId: "d", terminal: "t4" },
+    ],
+    { density: "2x2" },
+  );
+  const w2211 = insertLeafAtOuterEdge(grid2x2, "right", "empty:e1");
+  assert.equal(w2211.ok, true);
+  assert.ok(splitTreeDepth(w2211.tree) <= MAX_SPLIT_DEPTH);
+  const w2221 = insertLeafInTree(w2211.tree, w2211.leafId, "bottom", "empty:e2");
+  assert.equal(w2221.ok, true);
+  assert.ok(splitTreeDepth(w2221.tree) <= MAX_SPLIT_DEPTH);
+  assert.equal(listTreeLeaves(w2221.tree).length, 6);
+  const back2211 = removeLeafInTree(w2221.tree, w2221.leafId, { donorKey: "empty:e1" });
+  assert.equal(back2211.ok, true);
+  assert.equal(listTreeLeaves(back2211.tree).length, 5);
+});
+
+test("pickOuterPlusHostSeams tucks outer + controls into central edge-reaching seams with fallback when absent", () => {
+  const mkSlots = (n) =>
+    Array.from({ length: n }, (_, i) => ({ key: `k${i}`, spaceId: `s${i}`, terminal: `t${i}` }));
+
+  // 1-tile leaf: neither seam exists -> fallback rails on both edges
+  const one = buildSplitTreeFromSlots(mkSlots(1), { density: "auto" });
+  assert.deepEqual(pickOuterPlusHostSeams(one), { rightHost: null, bottomHost: null });
+
+  // 2x2 grid: central horizontal seam hosts right +, bottom row vertical seam hosts bottom +
+  const g2x2 = buildSplitTreeFromSlots(mkSlots(4), { density: "2x2" });
+  const h2x2 = pickOuterPlusHostSeams(g2x2);
+  assert.deepEqual(h2x2.rightHost, { runId: "r1", index: 0 });
+  assert.deepEqual(h2x2.bottomHost, { runId: "r3", index: 0 });
+
+  // Focus mode (hero | [b / c]): right column seam hosts right +, root vertical seam hosts bottom +
+  const focus = buildSplitTreeFromSlots(mkSlots(3), { density: "focus" });
+  const hFocus = pickOuterPlusHostSeams(focus);
+  assert.deepEqual(hFocus.rightHost, { runId: "r2", index: 0 });
+  assert.deepEqual(hFocus.bottomHost, { runId: "r1", index: 0 });
+
+  // 1x3 horizontal row: bottom edge hosted by center vertical seam (index 0 or 1), right falls back to rail
+  const row3 = {
+    kind: "run",
+    id: "r1",
+    dir: "row",
+    weight: 1000,
+    children: [
+      { kind: "leaf", id: "l1", slotKey: "a", weight: 250 },
+      { kind: "leaf", id: "l2", slotKey: "b", weight: 250 },
+      { kind: "leaf", id: "l3", slotKey: "c", weight: 250 },
+      { kind: "leaf", id: "l4", slotKey: "d", weight: 250 },
+    ],
+  };
+  const hRow4 = pickOuterPlusHostSeams(row3);
+  assert.equal(hRow4.rightHost, null);
+  assert.deepEqual(hRow4.bottomHost, { runId: "r1", index: 1 }); // exact center seam at x = 500!
+
+  // 2x2|1x1: right tile spans full height so no horizontal seam touches right edge -> fallback right rail, hosted bottom +
+  const w2211 = insertLeafAtOuterEdge(g2x2, "right", "empty:e1");
+  const h2211 = pickOuterPlusHostSeams(w2211.tree);
+  assert.equal(h2211.rightHost, null);
+  assert.ok(h2211.bottomHost !== null);
 });

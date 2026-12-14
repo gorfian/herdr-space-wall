@@ -433,6 +433,20 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
   const seenTerms = new Set();
 
   for (const slot of slots ?? []) {
+    if (slot?.empty && slot.key) {
+      if (seenKeys.has(slot.key)) continue;
+      seenKeys.add(slot.key);
+      result.push({
+        key: String(slot.key),
+        name: slot.name || "New tile",
+        empty: true,
+        donorKey: slot.donorKey ?? null,
+        spaceId: null,
+        spaceIds: [],
+        terminal: null,
+      });
+      continue;
+    }
     if (slot?.perTerminal && slot.terminal) {
       if (seenTerms.has(slot.terminal)) continue;
       const grp = groups.find((g) => g.spaceIds.some((id) => slotOwnsSpace(slot, id)));
@@ -749,7 +763,7 @@ export function hasDeadSlotTerminal(slots, spaceList, paneList, agentList) {
       if (it.terminal) live.add(it.terminal);
     }
   }
-  return slots.some((s) => s?.terminal && !live.has(s.terminal));
+  return slots.some((s) => !s?.empty && s?.terminal && !live.has(s.terminal));
 }
 
 // ============================================================================
@@ -1028,16 +1042,151 @@ export function moveLeafInTree(tree, fromLeafId, targetLeafId, side) {
   return { ok: true, tree: next };
 }
 
-/** Remove `leafId` and collapse its parent run so neighboring tiles seamlessly expand (merge). */
-export function removeLeafInTree(tree, leafId) {
+export function makeEmptySlot(slots = [], { donorKey = null } = {}) {
+  const used = new Set((slots ?? []).map((s) => slotKeyOf(s)));
+  let i = 1;
+  while (used.has(`empty:e${i}`)) i++;
+  return {
+    key: `empty:e${i}`,
+    name: "New tile",
+    empty: true,
+    donorKey: donorKey ?? null,
+    spaceId: null,
+    spaceIds: [],
+    terminal: null,
+  };
+}
+
+/**
+ * Remove `leafId` and collapse its parent run so neighboring tiles seamlessly expand (merge).
+ * Returns the removed child's weight directly to `donorKey` (if a sibling) or an adjacent sibling
+ * so unrelated siblings in 3+ child runs keep their exact original proportions.
+ */
+export function removeLeafInTree(tree, leafId, { donorKey = null } = {}) {
   const leaves = listTreeLeaves(tree);
   if (leaves.length <= 1) return { ok: false, reason: "last" };
   const copy = cloneSplitTree(tree);
   const hit = findSplitNode(copy, leafId);
   if (!hit || hit.node.kind !== "leaf" || !hit.parent) return { ok: false, reason: "missing" };
-  hit.parent.children.splice(hit.index, 1);
+  const parent = hit.parent;
+  const removedWeight = hit.node.weight > 0 ? hit.node.weight : 0;
+  let recipient = null;
+  if (donorKey) {
+    recipient = parent.children.find((ch, i) => i !== hit.index && ch.kind === "leaf" && ch.slotKey === donorKey) ?? null;
+  }
+  if (!recipient) {
+    recipient = parent.children[hit.index - 1] ?? parent.children[hit.index + 1] ?? null;
+  }
+  if (recipient && removedWeight > 0) {
+    recipient.weight = (recipient.weight > 0 ? recipient.weight : 0) + removedWeight;
+  }
+  parent.children.splice(hit.index, 1);
   const next = normalizeSplitTree(collapseSplitTree(copy));
   return { ok: true, tree: next };
+}
+
+/** Insert a new leaf directly at a seam between `children[index]` and `children[index + 1]` in `runId`. */
+export function insertLeafAtSeam(tree, runId, index, newSlotKey) {
+  if (listTreeLeaves(tree).length >= MAX_WALL_TILES) return { ok: false, reason: "limit" };
+  const copy = cloneSplitTree(tree);
+  const hit = findSplitNode(copy, runId);
+  if (!hit || hit.node.kind !== "run") return { ok: false, reason: "missing" };
+  const run = hit.node;
+  if (!Number.isInteger(index) || index < 0 || index + 1 >= run.children.length) {
+    return { ok: false, reason: "index" };
+  }
+  const a = run.children[index];
+  const b = run.children[index + 1];
+  const pairWeight = (a.weight > 0 ? a.weight : 1) + (b.weight > 0 ? b.weight : 1);
+  // Carve a fair 1/3 share from the adjacent pair (leaving any 3rd sibling untouched!)
+  const takeA = Math.max(1, Math.round(a.weight / 3));
+  const takeB = Math.max(1, Math.round(b.weight / 3));
+  a.weight = Math.max(1, a.weight - takeA);
+  b.weight = Math.max(1, b.weight - takeB);
+  const insertedWeight = Math.max(1, pairWeight - a.weight - b.weight);
+  const leafId = nextSplitId(copy, "l");
+  const leaf = makeSplitLeaf(newSlotKey, insertedWeight, leafId);
+  run.children.splice(index + 1, 0, leaf);
+  const next = normalizeSplitTree(collapseSplitTree(copy));
+  if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
+  return { ok: true, tree: next, leafId };
+}
+
+/** Append a new leaf onto the outer edge (`right` or `bottom`) of the entire wall tree. */
+export function insertLeafAtOuterEdge(tree, side, newSlotKey) {
+  if (side !== "right" && side !== "bottom" && side !== "left" && side !== "top") {
+    return { ok: false, reason: "side" };
+  }
+  if (listTreeLeaves(tree).length >= MAX_WALL_TILES) return { ok: false, reason: "limit" };
+  const copy = cloneSplitTree(tree);
+  const leafId = nextSplitId(copy, "l");
+  const wantDir = side === "left" || side === "right" ? "row" : "column";
+  const before = side === "left" || side === "top";
+  let next;
+  if (!copy) {
+    next = makeSplitLeaf(newSlotKey, SPLIT_UNIT, leafId);
+  } else if (copy.kind === "run" && copy.dir === wantDir) {
+    const share = Math.max(1, Math.round(SPLIT_UNIT / (copy.children.length + 1)));
+    const leaf = makeSplitLeaf(newSlotKey, share, leafId);
+    if (before) copy.children.unshift(leaf);
+    else copy.children.push(leaf);
+    next = normalizeSplitTree(collapseSplitTree(copy));
+  } else {
+    const runId = nextSplitId(copy, "r");
+    const leaf = makeSplitLeaf(newSlotKey, 350, leafId);
+    const existing = { ...copy, weight: 650 };
+    next = normalizeSplitTree(collapseSplitTree(makeSplitRun(wantDir, before ? [leaf, existing] : [existing, leaf], SPLIT_UNIT, runId)));
+  }
+  if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
+  return { ok: true, tree: next, leafId };
+}
+
+/** Swap adjacent siblings `children[index]` and `children[index + 1]` inside `runId`. */
+export function swapRunSiblings(tree, runId, index) {
+  const copy = cloneSplitTree(tree);
+  const hit = findSplitNode(copy, runId);
+  if (!hit || hit.node.kind !== "run") return { ok: false, reason: "missing" };
+  const run = hit.node;
+  if (!Number.isInteger(index) || index < 0 || index + 1 >= run.children.length) {
+    return { ok: false, reason: "index" };
+  }
+  const tmp = run.children[index];
+  run.children[index] = run.children[index + 1];
+  run.children[index + 1] = tmp;
+  return { ok: true, tree: normalizeSplitTree(copy) };
+}
+
+/**
+ * Merge across a seam between `children[index]` ("a") and `children[index + 1]` ("b").
+ * Keeps `keepSide` ("a" or "b") with its entire internal sub-tree intact, removes the other branch,
+ * and hands the removed branch's exact weight straight to the survivor (sibling C stays untouched).
+ */
+export function mergeSeamBranch(tree, runId, index, keepSide = "a") {
+  const copy = cloneSplitTree(tree);
+  const hit = findSplitNode(copy, runId);
+  if (!hit || hit.node.kind !== "run") return { ok: false, reason: "missing" };
+  const run = hit.node;
+  if (!Number.isInteger(index) || index < 0 || index + 1 >= run.children.length) {
+    return { ok: false, reason: "index" };
+  }
+  const dropIdx = keepSide === "b" ? index : index + 1;
+  const keepIdx = keepSide === "b" ? index + 1 : index;
+  const dropped = run.children[dropIdx];
+  const kept = run.children[keepIdx];
+  const removedSlotKeys = listTreeLeaves(dropped).map((l) => l.slotKey);
+  kept.weight = (kept.weight > 0 ? kept.weight : 0) + (dropped.weight > 0 ? dropped.weight : 0);
+  run.children.splice(dropIdx, 1);
+  const next = normalizeSplitTree(collapseSplitTree(copy));
+  return { ok: true, tree: next, removedSlotKeys };
+}
+
+/** Replace a leaf's `slotKey` in place (used when filling an empty placeholder tile). */
+export function replaceLeafSlotKey(tree, leafId, nextSlotKey) {
+  const copy = cloneSplitTree(tree);
+  const hit = findSplitNode(copy, leafId);
+  if (!hit || hit.node.kind !== "leaf") return { ok: false, reason: "missing" };
+  hit.node.slotKey = String(nextSlotKey);
+  return { ok: true, tree: copy };
 }
 
 /** Resize adjacent siblings `children[index]` and `children[index + 1]` inside `runId`. */
@@ -1194,6 +1343,47 @@ export function computeTreeRects(tree, x = 0, y = 0, w = 1, h = 1) {
   };
   walk(tree, x, y, w, h);
   return { leaves, splitters };
+}
+
+/**
+ * Choose which existing internal seams can host the outer-right ("add column")
+ * and outer-bottom ("add row") `+` buttons so we reclaim outer margin space
+ * whenever a matching directional gutter reaches that window edge.
+ *
+ * - `rightHost`: a horizontal (`dir === "column"`) splitter whose right end
+ *   touches the wall's right edge (`x + w >= 999`), closest to vertical center.
+ * - `bottomHost`: a vertical (`dir === "row"`) splitter whose bottom end
+ *   touches the wall's bottom edge (`y + h >= 999`), closest to horizontal center.
+ */
+export function pickOuterPlusHostSeams(tree) {
+  if (!tree || tree.kind !== "run") {
+    return { rightHost: null, bottomHost: null };
+  }
+  const { splitters } = computeTreeRects(tree, 0, 0, SPLIT_UNIT, SPLIT_UNIT);
+  const edgeEps = 1.5;
+  const center = SPLIT_UNIT / 2;
+
+  let rightHost = null;
+  let bestRightDist = Infinity;
+  let bottomHost = null;
+  let bestBottomDist = Infinity;
+
+  for (const s of splitters) {
+    if (s.dir === "column" && s.x + s.w >= SPLIT_UNIT - edgeEps) {
+      const dist = Math.abs(s.y - center);
+      if (dist < bestRightDist - 0.01) {
+        bestRightDist = dist;
+        rightHost = { runId: s.runId, index: s.index };
+      }
+    } else if (s.dir === "row" && s.y + s.h >= SPLIT_UNIT - edgeEps) {
+      const dist = Math.abs(s.x - center);
+      if (dist < bestBottomDist - 0.01) {
+        bestBottomDist = dist;
+        bottomHost = { runId: s.runId, index: s.index };
+      }
+    }
+  }
+  return { rightHost, bottomHost };
 }
 
 /**

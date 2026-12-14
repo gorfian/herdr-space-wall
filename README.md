@@ -19,7 +19,7 @@ Your existing layouts stay untouched; `Ctrl+Shift+L` switches between `main` and
 
 1. Download and extract the release archive (or clone this repo) to a temporary folder. Locate your Herdr app folder: `~/.config/herdr-app` on Linux/macOS or `%USERPROFILE%\.config\herdr-app` on Windows (or `HERDR_APP_HOME` if set).
 2. Check the mod first: `herdr-app check mods/space-wall`.
-3. Copy `mods/space-wall` (including `cats/`) to your app folder's `mods/space-wall`, and copy `layouts/space-wall.json` to `layouts/space-wall.json`.
+3. Copy `mods/space-wall` (including `cats/` and `icons/`) to your app folder's `mods/space-wall`, and copy `layouts/space-wall.json` to `layouts/space-wall.json`.
 4. Switch to the layout: `herdr-app do layout.switch --name space-wall`, then run `herdr-app status` and confirm zero errors.
 5. Click the cat button at the left of the tab strip (or run **Space Wall: Toggle** from the command palette). Try **Focus**, then **Exit**.
 6. Optional shortcut — merge [keys.json](keys.json) into your existing `keys.json`. It adds only `ctrl-shift-a` on `layout:space-wall`. Skip it if taken; editing `keys.json` means future Herdr default shortcut updates need manual merging.
@@ -75,12 +75,14 @@ Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the e
 
 ## Using the wall
 
-- **Arrange, split, move, resize & merge tiles:** Click **Arrange** in the toolbar (or run **Space Wall: Arrange Tiles**) to open the visual split-tree editor — click any tile for 4-edge **+** split buttons, click **Move tile** to dock it onto any edge of another tile, nudge splitters (`‹`/`›`, `▲`/`▼`), **Merge / remove** a tile so neighbors absorb its space, or hit **=** to equalize while keeping your custom split topology. You can also click **◫** on any tile header to split directly with another space or **another live tab/agent from the same space** (side-by-side!), and **↩** / **↪** undo or redo up to 30 layout changes.
+- **Direct seam controls (split, resize, swap & merge in place):** Every gutter between tiles is a live `18 px` seam bar — drag anywhere on it to resize smoothly (3rd siblings stay still; 1 Undo step per drag), double-click to snap 50/50, or use the centered **`+`** (insert an empty tile right here), **`↔` / `↕`** (swap the two neighbors), and **`−`** (merge across the seam, preserving nested sub-splits) buttons. To expand the outer grid, click the rounded **`|+`** (append column on right) or **`‾/+`** (append row on bottom) pills tucked into the edge-reaching central seams (with slim fallback rails on 1-tile or single-row/column layouts).
+- **Inline empty tiles (layout first, pick second):** Clicking any **`+`**, **`|+`**, or **`‾/+`** inserts a live placeholder tile immediately so you can drag seams or sub-split (`+ →` / `+ ↓`, e.g. `2×2` → `2×2|1×1` → `2×2|2×1`) before choosing what goes in it — pick an off-wall space, show another tab from an on-wall space side-by-side, spawn **`+ New space`**, or hit **`Cancel`** to restore the donor tile's exact size.
+- **Visual Arrange canvas & Undo/Redo:** Click **Arrange** in the toolbar (or run **Space Wall: Arrange Tiles**) to dock/move tiles onto any edge of another tile, click **=** to equalize split sizes while keeping custom topology, and use **↩** / **↪** to undo or redo up to 30 layout changes.
 - Click **+** at the end of a tile's tab strip (or run **Space Wall: New Tab in Focused Tile**) to open a new Terminal or installed agent in that tile's live working directory, with `1`–`9` shortcuts and per-machine pills on merged tiles. The tile switches to the new tab automatically.
 - Manage tabs right inside each tile: double-click any tab pill to rename it, right-click for Herdr's native tab menu, or click **×** on the active tab pill to close it (the tile heals to the next live tab automatically). Use **+ New space** in the Space Picker to create and load a new space without leaving the wall.
 - Click **needs you** or **done** to cycle through agents. Click a space name to change or swap the tile. **Agents** prioritizes spaces with agents and falls back to terminals when there are none; **All** also includes shell-only spaces.
 - **Merge** unifies matching space names across peered machines into one tile with color-coded machine groups. The switch appears automatically when names overlap.
-- **‹ ›** reorder cards, **★** promotes a Focus tile, **□** maximizes it, **⤢** returns to its pane outside the wall and **×** hides it. Drag any divider to resize; **=** resets split sizes. **Cats** hides or shows the companions and Cat Lounge.
+- Each tile header keeps clean vector controls: **★** promotes a Focus tile, **Maximize / Restore** expands a tile inside the wall, **Expand** jumps back to that pane in normal Herdr view, and **×** merges/closes the tile. **Cats** hides or shows the companions and Cat Lounge.
 - Search **Space Wall** in the palette for commands including **Arrange Tiles**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically and delegate to pane navigation outside the wall (none are bound by default).
 
 ## Upgrade or remove
@@ -95,6 +97,6 @@ Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the e
 
 Run `node --test mods/space-wall/grid.test.mjs` with Node 18+ and `herdr-app check mods/space-wall`. Node is only for tests.
 
-Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, in-tile tabs and 24 original pixel-art cat sprites), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview) and **Garrett** (independent review and cross-platform Linux verification).
+Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, seam controls, in-tile tabs, 10 vector UI icons and 24 original pixel-art cat sprites), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review and cross-platform Linux verification), and **Odin, Quincy, Colette & Olaf** (in-place seam UX, donor-weight restoration and edge-case design review).
 
 The layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods). See the [MIT license](LICENSE).
