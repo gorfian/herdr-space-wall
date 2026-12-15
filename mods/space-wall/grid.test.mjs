@@ -2,16 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   MAX_SPLIT_DEPTH,
+  WALL_TEMPLATES,
   applySpaceSwap,
   breedForColor,
   buildSpaceSlots,
   buildSplitTreeFromSlots,
+  buildTemplateWall,
   catStateFor,
   clampFontSize,
   columnsFor,
   computeTreeRects,
+  createWallSnapshot,
   cycleAttention,
   densityMaxTiles,
+  describeTreeTopology,
   equalizeSplitTree,
   extractNodeWeights,
   findLeafBySlotKey,
@@ -23,6 +27,7 @@ import {
   groupUrgentStatus,
   hasDeadSlotTerminal,
   hasMergeableSpaces,
+  hitTestTileDrop,
   insertLeafAtOuterEdge,
   insertLeafAtSeam,
   insertLeafInTree,
@@ -46,6 +51,7 @@ import {
   removeSlot,
   replaceLeafSlotKey,
   resizeTreePair,
+  resolveSnapshotToLive,
   rowSizes,
   slotOwnsSpace,
   splitTreeDepth,
@@ -764,4 +770,86 @@ test("pickOuterPlusHostSeams tucks outer + controls into central edge-reaching s
   const h2211 = pickOuterPlusHostSeams(w2211.tree);
   assert.equal(h2211.rightHost, null);
   assert.ok(h2211.bottomHost !== null);
+});
+
+test("hitTestTileDrop resolves center swap and 4 edge dock zones accurately across arbitrary trees", () => {
+  const slots = [
+    { key: "a", spaceId: "a", terminal: "t1" },
+    { key: "b", spaceId: "b", terminal: "t2" },
+    { key: "c", spaceId: "c", terminal: "t3" },
+    { key: "d", spaceId: "d", terminal: "t4" },
+  ];
+  const g2x2 = buildSplitTreeFromSlots(slots, { density: "2x2" });
+  const bounds = { x: 0, y: 0, w: 1000, h: 1000 };
+  const aId = findLeafBySlotKey(g2x2, "a").id;
+  const bId = findLeafBySlotKey(g2x2, "b").id;
+
+  // Hovering own tile returns null
+  assert.equal(hitTestTileDrop(g2x2, 250, 250, bounds, aId), null);
+  // Outside wall returns null
+  assert.equal(hitTestTileDrop(g2x2, -10, 250, bounds, aId), null);
+  // Center of tile B (x: 500..1000, y: 0..500) -> swap
+  assert.deepEqual(hitTestTileDrop(g2x2, 750, 250, bounds, aId), { leafId: bId, slotKey: "b", zone: "swap" });
+  // Left edge of tile B -> left
+  assert.deepEqual(hitTestTileDrop(g2x2, 530, 250, bounds, aId), { leafId: bId, slotKey: "b", zone: "left" });
+  // Right edge of tile B -> right
+  assert.deepEqual(hitTestTileDrop(g2x2, 970, 250, bounds, aId), { leafId: bId, slotKey: "b", zone: "right" });
+  // Top edge of tile B -> top
+  assert.deepEqual(hitTestTileDrop(g2x2, 750, 30, bounds, aId), { leafId: bId, slotKey: "b", zone: "top" });
+  // Bottom edge of tile B -> bottom
+  assert.deepEqual(hitTestTileDrop(g2x2, 750, 470, bounds, aId), { leafId: bId, slotKey: "b", zone: "bottom" });
+});
+
+test("wall templates, topology labels, and saved snapshots round-trip cleanly onto live spaces", () => {
+  // All built-in templates respect MAX_SPLIT_DEPTH and pad cleanly with empty placeholders
+  for (const tpl of WALL_TEMPLATES) {
+    const built = buildTemplateWall(tpl.id, [{ key: "name:ops", name: "ops", spaceId: "sp1", spaceIds: ["sp1"], terminal: "t1" }]);
+    assert.ok(built, `template ${tpl.id} should build`);
+    assert.equal(built.slots.length, tpl.count);
+    assert.ok(splitTreeDepth(built.splitTree) <= MAX_SPLIT_DEPTH);
+    assert.equal(built.slots[0].key, "name:ops");
+    assert.equal(built.slots[tpl.count - 1].empty, true);
+  }
+  const tpl221 = buildTemplateWall("2x2-right", []);
+  assert.equal(describeTreeTopology(tpl221.splitTree), "2×2 | 1×1");
+
+  // Save a snapshot and restore it when one space closed and another new space opened
+  const origSlots = [
+    { key: "name:alpha", name: "alpha", spaceId: "s1", spaceIds: ["s1"], terminal: "t1" },
+    { key: "name:beta", name: "beta", spaceId: "s2", spaceIds: ["s2"], terminal: "t2" },
+    { key: "name:gamma", name: "gamma", spaceId: "s3", spaceIds: ["s3"], terminal: "t3" },
+  ];
+  const focusTree = buildSplitTreeFromSlots(origSlots, { density: "focus" });
+  const snap = createWallSnapshot("My Focus", origSlots, focusTree, []);
+  assert.equal(snap.name, "My Focus");
+  assert.equal(snap.tileCount, 3);
+  assert.equal(snap.topology, "1×1 | 1×2");
+
+  // Now beta is closed, delta is open -> alpha & gamma match exact saved positions, delta fills beta's spot!
+  const liveSpaces = [
+    { id: "s1", name: "alpha", tabs: [{ id: "tb1", index: 1, name: "1", active: true }] },
+    { id: "s3", name: "gamma", tabs: [{ id: "tb3", index: 1, name: "1", active: true }] },
+    { id: "s4", name: "delta", tabs: [{ id: "tb4", index: 1, name: "1", active: true }] },
+  ];
+  const livePanes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p3", tab: "tb3", terminal: "t3" },
+    { pane: "p4", tab: "tb4", terminal: "t4" },
+  ];
+  const restored = resolveSnapshotToLive(snap, [], liveSpaces, livePanes, [], { mergeByName: true });
+  assert.equal(restored.slots.length, 3);
+  assert.deepEqual(
+    listTreeLeaves(restored.splitTree).map((l) => l.slotKey),
+    ["name:alpha", "name:delta", "name:gamma"],
+  );
+  // Proportions preserved verbatim from Focus (623 / 377)
+  assert.equal(restored.splitTree.children[0].weight, 623);
+  assert.equal(restored.splitTree.children[1].weight, 377);
+
+  // If fewer live spaces exist than leaves in the snapshot, geometry stays intact with an empty placeholder!
+  const restoredSparse = resolveSnapshotToLive(snap, [], [liveSpaces[0]], [livePanes[0]], [], { mergeByName: true });
+  assert.equal(restoredSparse.slots.length, 3);
+  assert.equal(restoredSparse.slots[0].key, "name:alpha");
+  assert.equal(restoredSparse.slots[1].empty, true);
+  assert.equal(restoredSparse.slots[2].empty, true);
 });

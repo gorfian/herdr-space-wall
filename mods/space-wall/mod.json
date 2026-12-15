@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -24,6 +24,13 @@
       "group": "Layout",
       "words": "arrange custom split move merge resize layout editor space wall",
       "about": "Open the visual Arrange canvas to split, move, resize, or merge Space Wall tiles"
+    },
+    {
+      "title": "Space Wall: Saved Presets & Templates",
+      "command": "space-wall.presets",
+      "group": "Layout",
+      "words": "preset snapshot save layout template 2x2 focus space wall",
+      "about": "Save the current Space Wall layout or recall a saved preset or asymmetric template"
     },
     {
       "title": "Space Wall: Split Focused Tile Right",

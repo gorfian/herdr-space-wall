@@ -1387,6 +1387,281 @@ export function pickOuterPlusHostSeams(tree) {
 }
 
 /**
+ * Hit-test window coordinates `(px, py)` against a split tree mapped into `bounds`
+ * (`{ x, y, w, h }`) for direct tile-header drag-and-drop swap / edge docking.
+ *
+ * Returns `{ leafId, slotKey, zone }` where `zone` is `"swap"` (center 56%×56%)
+ * or `"left"` | `"right"` | `"top"` | `"bottom"` (outer 22% edge strips), or `null`
+ * if outside the wall or over `fromLeafId`.
+ */
+export function hitTestTileDrop(tree, px, py, bounds, fromLeafId = null) {
+  if (!tree || !bounds || bounds.w <= 0 || bounds.h <= 0) return null;
+  if (px < bounds.x || px > bounds.x + bounds.w || py < bounds.y || py > bounds.y + bounds.h) {
+    return null;
+  }
+  const { leaves } = computeTreeRects(tree, bounds.x, bounds.y, bounds.w, bounds.h);
+  const hit = leaves.find((l) => px >= l.x && px <= l.x + l.w && py >= l.y && py <= l.y + l.h);
+  if (!hit || (fromLeafId && hit.id === fromLeafId)) return null;
+  const rx = hit.w > 0 ? (px - hit.x) / hit.w : 0.5;
+  const ry = hit.h > 0 ? (py - hit.y) / hit.h : 0.5;
+  const edge = 0.22;
+  const dLeft = rx;
+  const dRight = 1 - rx;
+  const dTop = ry;
+  const dBottom = 1 - ry;
+  const minEdge = Math.min(dLeft, dRight, dTop, dBottom);
+  let zone = "swap";
+  if (minEdge < edge) {
+    if (minEdge === dLeft) zone = "left";
+    else if (minEdge === dRight) zone = "right";
+    else if (minEdge === dTop) zone = "top";
+    else zone = "bottom";
+  }
+  return { leafId: hit.id, slotKey: hit.slotKey, zone };
+}
+
+/** Produce a compact human-readable topology badge for any split tree (e.g. "2×2", "2×2 | 1×1"). */
+export function describeTreeTopology(tree) {
+  if (!tree) return "Empty";
+  if (tree.kind === "leaf") return "1×1";
+  const count = listTreeLeaves(tree).length;
+  if (tree.dir === "column") {
+    const allLeaves = tree.children.every((c) => c.kind === "leaf");
+    if (allLeaves) return `1×${tree.children.length}`;
+    const rowLens = tree.children.map((c) => (c.kind === "leaf" ? 1 : c.dir === "row" && c.children.every((g) => g.kind === "leaf") ? c.children.length : null));
+    if (rowLens.every((n) => n !== null)) {
+      if (rowLens.every((n) => n === rowLens[0])) return `${rowLens[0]}×${rowLens.length}`;
+      return rowLens.join(" / ");
+    }
+  } else if (tree.dir === "row") {
+    const allLeaves = tree.children.every((c) => c.kind === "leaf");
+    if (allLeaves) return `${tree.children.length} cols`;
+    const parts = tree.children.map((c) => {
+      if (c.kind === "leaf") return "1×1";
+      if (c.dir === "column" && c.children.every((g) => g.kind === "leaf")) return `1×${c.children.length}`;
+      return describeTreeTopology(c);
+    });
+    if (parts.length <= 3) return parts.join(" | ");
+  }
+  return `${count} tiles`;
+}
+
+/** Built-in asymmetric starter templates for the Presets popup. */
+export const WALL_TEMPLATES = [
+  { id: "2x2-right", name: "2×2 | 1×1", subtitle: "Four-tile grid + tall right column", count: 5 },
+  { id: "left-2x2", name: "1×1 | 2×2", subtitle: "Tall left hero + four-tile grid", count: 5 },
+  { id: "top-3", name: "Hero / 3", subtitle: "Wide top pane over 3 columns", count: 4 },
+  { id: "cols-3", name: "3 Columns", subtitle: "Three tall side-by-side panes", count: 3 },
+];
+
+/** Build a clean split tree and slot list for a built-in template, padding with empty placeholders if needed. */
+export function buildTemplateWall(templateId, slots = []) {
+  const baseSlots = (slots ?? []).filter((s) => !s?.empty).map((s) => ({ ...s }));
+  const ensureCount = (n) => {
+    const out = baseSlots.slice(0, n);
+    while (out.length < n) out.push(makeEmptySlot(out));
+    return out;
+  };
+  let finalSlots;
+  let tree;
+  if (templateId === "2x2-right") {
+    finalSlots = ensureCount(5);
+    const k = finalSlots.map(slotKeyOf);
+    tree = makeSplitRun(
+      "row",
+      [
+        makeSplitRun(
+          "column",
+          [
+            makeSplitRun("row", [makeSplitLeaf(k[0], 500, "l1"), makeSplitLeaf(k[1], 500, "l2")], 500, "r3"),
+            makeSplitRun("row", [makeSplitLeaf(k[2], 500, "l3"), makeSplitLeaf(k[3], 500, "l4")], 500, "r4"),
+          ],
+          660,
+          "r2",
+        ),
+        makeSplitLeaf(k[4], 340, "l5"),
+      ],
+      SPLIT_UNIT,
+      "r1",
+    );
+  } else if (templateId === "left-2x2") {
+    finalSlots = ensureCount(5);
+    const k = finalSlots.map(slotKeyOf);
+    tree = makeSplitRun(
+      "row",
+      [
+        makeSplitLeaf(k[0], 380, "l1"),
+        makeSplitRun(
+          "column",
+          [
+            makeSplitRun("row", [makeSplitLeaf(k[1], 500, "l2"), makeSplitLeaf(k[2], 500, "l3")], 500, "r3"),
+            makeSplitRun("row", [makeSplitLeaf(k[3], 500, "l4"), makeSplitLeaf(k[4], 500, "l5")], 500, "r4"),
+          ],
+          620,
+          "r2",
+        ),
+      ],
+      SPLIT_UNIT,
+      "r1",
+    );
+  } else if (templateId === "top-3") {
+    finalSlots = ensureCount(4);
+    const k = finalSlots.map(slotKeyOf);
+    tree = makeSplitRun(
+      "column",
+      [
+        makeSplitLeaf(k[0], 520, "l1"),
+        makeSplitRun(
+          "row",
+          [makeSplitLeaf(k[1], 334, "l2"), makeSplitLeaf(k[2], 333, "l3"), makeSplitLeaf(k[3], 333, "l4")],
+          480,
+          "r2",
+        ),
+      ],
+      SPLIT_UNIT,
+      "r1",
+    );
+  } else if (templateId === "cols-3") {
+    finalSlots = ensureCount(3);
+    const k = finalSlots.map(slotKeyOf);
+    tree = makeSplitRun(
+      "row",
+      [makeSplitLeaf(k[0], 334, "l1"), makeSplitLeaf(k[1], 333, "l2"), makeSplitLeaf(k[2], 333, "l3")],
+      SPLIT_UNIT,
+      "r1",
+    );
+  } else {
+    return null;
+  }
+  return { slots: finalSlots, splitTree: normalizeSplitTree(collapseSplitTree(tree)) };
+}
+
+/** Create a JSON-serializable snapshot of the current wall layout and slot bindings. */
+export function createWallSnapshot(name, slots, splitTree, existing = []) {
+  const cleanTree = normalizeSplitTree(cloneSplitTree(splitTree));
+  if (!cleanTree) return null;
+  const usedIds = new Set((existing ?? []).map((s) => s?.id));
+  let seq = 1;
+  while (usedIds.has(`snap-${seq}`)) seq++;
+  const topology = describeTreeTopology(cleanTree);
+  const cleanName = String(name ?? "").trim().slice(0, 32) || topology;
+  const leafKeys = listTreeLeaves(cleanTree).map((l) => l.slotKey);
+  const slotByKey = new Map((slots ?? []).map((s) => [slotKeyOf(s), s]));
+  const slotNames = leafKeys
+    .map((k) => {
+      const s = slotByKey.get(k);
+      if (!s || s.empty) return null;
+      return s.name || s.spaceId || null;
+    })
+    .filter(Boolean);
+  return {
+    id: `snap-${seq}`,
+    name: cleanName,
+    topology,
+    tileCount: leafKeys.length,
+    slotNames,
+    tree: cleanTree,
+    savedAt: Date.now(),
+  };
+}
+
+/**
+ * Restore a saved snapshot onto the currently live spaces/terminals:
+ * - Matches each leaf's saved slotKey to its live space/terminal when open.
+ * - Falls back to remaining open spaces (preferring current wall spaces, then off-wall spaces).
+ * - Fills any leftover leaves with inline empty placeholders so the saved geometry stays intact.
+ */
+export function resolveSnapshotToLive(snapshot, currentSlots, spaceList, paneList, agentList, { mergeByName = true } = {}) {
+  if (!snapshot?.tree) return null;
+  const tree = normalizeSplitTree(cloneSplitTree(snapshot.tree));
+  if (!tree) return null;
+  const leaves = listTreeLeaves(tree);
+  if (!leaves.length) return null;
+
+  // Build candidate pool of live slots: live space groups + live current wall slots
+  const groups = groupSpacesForWall(spaceList, { mergeByName });
+  const liveByKey = new Map();
+  const allLiveSlots = [];
+  for (const g of groups) {
+    const items = terminalsForGroup(g.spaces, paneList, agentList);
+    if (!items.length) continue;
+    const lead = leadTerminalForGroup(g.spaces, paneList, agentList);
+    if (!lead) continue;
+    const slot = {
+      key: g.key,
+      name: g.name,
+      spaceId: g.spaceIds[0],
+      spaceIds: g.spaceIds,
+      terminal: lead,
+    };
+    liveByKey.set(g.key, slot);
+    for (const sid of g.spaceIds) {
+      if (!liveByKey.has(sid)) liveByKey.set(sid, slot);
+    }
+    allLiveSlots.push(slot);
+  }
+  const curValid = reconcileSlots(currentSlots ?? [], spaceList, paneList, agentList, { mergeByName }).filter((s) => !s.empty);
+  for (const s of curValid) {
+    const k = slotKeyOf(s);
+    if (k && !liveByKey.has(k)) liveByKey.set(k, s);
+  }
+
+  // Pass 1: claim exact live matches for saved leaf keys
+  const assigned = new Map();
+  const usedKeys = new Set();
+  for (const leaf of leaves) {
+    if (leaf.slotKey.startsWith("empty:")) continue;
+    const match = liveByKey.get(leaf.slotKey);
+    if (match) {
+      const mk = slotKeyOf(match);
+      if (!usedKeys.has(mk)) {
+        usedKeys.add(mk);
+        assigned.set(leaf.id, match);
+      }
+    }
+  }
+
+  // Pass 2: fill unmatched leaves from remaining current-wall slots, then other live spaces, then empty placeholders
+  const fallbackPool = [
+    ...curValid.filter((s) => !usedKeys.has(slotKeyOf(s))),
+    ...allLiveSlots.filter((s) => !usedKeys.has(slotKeyOf(s))),
+  ];
+  const seenFallback = new Set(usedKeys);
+  const uniqueFallback = [];
+  for (const s of fallbackPool) {
+    const k = slotKeyOf(s);
+    if (!k || seenFallback.has(k)) continue;
+    seenFallback.add(k);
+    uniqueFallback.push(s);
+  }
+  let fbIdx = 0;
+  const resultSlots = [];
+  const leafSlotKeyMap = new Map();
+  for (const leaf of leaves) {
+    let slot = assigned.get(leaf.id) ?? null;
+    if (!slot && !leaf.slotKey.startsWith("empty:") && fbIdx < uniqueFallback.length) {
+      slot = uniqueFallback[fbIdx++];
+    }
+    if (!slot) {
+      slot = makeEmptySlot(resultSlots);
+    }
+    resultSlots.push(slot);
+    leafSlotKeyMap.set(leaf.id, slotKeyOf(slot));
+  }
+
+  const rebind = (n) => {
+    if (!n) return;
+    if (n.kind === "leaf") {
+      n.slotKey = leafSlotKeyMap.get(n.id) ?? n.slotKey;
+      return;
+    }
+    for (const ch of n.children ?? []) rebind(ch);
+  };
+  rebind(tree);
+  return { slots: resultSlots, splitTree: normalizeSplitTree(tree) };
+}
+
+/**
  * 2D geometric directional navigation across any arbitrary nested H/V split tree.
  * Picks the adjacent tile in `direction` with the tightest edge gap and best center alignment.
  */
