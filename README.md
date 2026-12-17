@@ -1,6 +1,6 @@
 # Space Wall for Herdr
 
-A Mission Control layout for Herdr that turns your window into a resizable grid of live terminals — one tile per space — with in-tile tab creation and management, cross-machine space merging, Focus hero mode, live agent callsigns and an optional pixel-art Cat Lounge. Click **Exit** (or press Ctrl+Shift+A) to return to your normal sidebar, tabs and font size with your selected terminal intact.
+A Mission Control layout for Herdr that turns your window into a resizable grid of live terminals — one tile per space — with in-tile tab creation and management, cross-machine space merging, Focus hero mode, live agent callsigns and **5 switchable Companion Art Packs** (8-bit Pixel Cats, 8-bit Pixel Critters, 8-bit Retro Bots, smooth illustrated Studio vectors, and crisp Minimal geometric emblems — plus per-agent custom local image avatars). Click **Exit** (or press Ctrl+Shift+A) to return to your normal sidebar, tabs and font size with your selected terminal intact.
 
 ![Four demo spaces with live status, agent names and a Cat Lounge](preview.png)
 
@@ -19,7 +19,7 @@ Your existing layouts stay untouched; `Ctrl+Shift+L` switches between `main` and
 
 1. Download and extract the release archive (or clone this repo) to a temporary folder. Locate your Herdr app folder: `~/.config/herdr-app` on Linux/macOS or `%USERPROFILE%\.config\herdr-app` on Windows (or `HERDR_APP_HOME` if set).
 2. Check the mod first: `herdr-app check mods/space-wall`.
-3. Copy `mods/space-wall` (including `cats/` and `icons/`) to your app folder's `mods/space-wall`, and copy `layouts/space-wall.json` to `layouts/space-wall.json`.
+3. Copy `mods/space-wall` (including `cats/`, `companions/`, and `icons/`) to your app folder's `mods/space-wall`, and copy `layouts/space-wall.json` to `layouts/space-wall.json`.
 4. Switch to the layout: `herdr-app do layout.switch --name space-wall`, then run `herdr-app status` and confirm zero errors.
 5. Click the cat button at the left of the tab strip (or run **Space Wall: Toggle** from the command palette). Try **Focus**, then **Exit**.
 6. Optional shortcut — merge [keys.json](keys.json) into your existing `keys.json`. It adds only `ctrl-shift-a` on `layout:space-wall`. Skip it if taken; editing `keys.json` means future Herdr default shortcut updates need manual merging.
@@ -56,26 +56,34 @@ Keep one `nav` listener in a persistent row (a 0 px block with only `nav: true` 
 
 ## Let an agent introduce itself
 
-Run this inside the agent's Herdr terminal, or add it to its startup instructions. Choose a short display name; the optional second label appears on hover.
+Run this inside the agent's Herdr terminal, or add it to its startup instructions. Choose a short display name; the optional second label appears on hover, and `space-wall.avatar` lets any agent pick its own companion sprite (or a local image under `~/.config/herdr-app/avatars/`):
 
 ```sh
-hc label "$HC_TERMINAL_ID" "space-wall.name=Nova" "space-wall.info=Map controls"
+hc label "$HC_TERMINAL_ID" "space-wall.name=Nova" "space-wall.info=Map controls" "space-wall.avatar=fox"
 ```
 ```powershell
-hc label $env:HC_TERMINAL_ID "space-wall.name=Nova" "space-wall.info=Map controls"
+hc label $env:HC_TERMINAL_ID "space-wall.name=Nova" "space-wall.info=Map controls" "space-wall.avatar=fox"
 ```
 
-The wall updates live. Explicit custom tab names win on the pill, with the callsign available on hover and in the Cat Lounge. Existing Herdr tab names stay untouched. Labels belong to the terminal and can outlive an agent turn — clear them before handoff and use public display text only:
+Built-in `space-wall.avatar` names work across every pack:
+- **Cats (8-bit):** `matcha`, `marmalade`, `mochi`, `lilac`, `tuxedo`, `calico`
+- **Critters (8-bit):** `frog`, `fox`, `penguin`, `owl`, `shiba`, `axolotl`
+- **Bots (8-bit):** `crt`, `astro`, `visor`, `ufo`, `mecha`, `orb`
+- **Studio (smooth vector):** `sprout`, `sun`, `cloud`, `ghost`, `bot`, `planet`
+- **Minimal (geometric vector):** `hex`, `diamond`, `ring`, `star`, `prism`, `orbit`
+- **Local custom images & agent selfies:** drop (or let an agent self-generate!) any `.png`, `.jpg`, `.webp`, or `.svg` file into `~/.config/herdr-app/avatars/` (Windows: `%USERPROFILE%\.config\herdr-app\avatars\`, or `$HERDR_APP_HOME/avatars/`) and set `space-wall.avatar=avatars/my-selfie.png`! Local avatar files apply on local terminals (with a live status dot badge), while all 30 built-in companion names work portably across peered machines.
+
+The wall updates live. Explicit custom tab names win on the pill, with the callsign available on hover and in the Lounge dock. Existing Herdr tab names stay untouched. Labels belong to the terminal and can outlive an agent turn — clear them before handoff and use public display text only:
 
 ```sh
-hc label "$HC_TERMINAL_ID" space-wall.name= space-wall.info=
+hc label "$HC_TERMINAL_ID" space-wall.name= space-wall.info= space-wall.avatar=
 ```
 
 Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the exact address shown by `hc ls`. No messaging service is needed.
 
 ## Using the wall
 
-- **Streamlined toolbar (`Layout ▾` & `View ▾`):** One calm top bar with **Agent spaces / All**, **`Layout ▾`** (apply-first grid modes `Auto / 2×2 / 3×2 / Focus`, saved presets with proportional wireframe thumbnails, asymmetric templates `2×2 | 1×1`, `1×1 | 2×2`, `Hero / 3`, `3 Columns`, `Save current…`, `Equalize`, `Arrange…`, and `Reset wall`), **`View ▾`** (terminal font `A− / A+`, cross-machine `Merge`, `Pixel Cats` + `Cat Lounge` mode `All / Attention / Off`, and live **Light / Dark / Custom** theme swatches), contextual `↩` / `↪` Undo/Redo, **`+ N off-wall`**, and ghost **`Exit`**. Space Wall also remembers your tile arrangement across `Exit` and re-entry (`Reset wall` restores auto-picked defaults).
+- **Streamlined toolbar (`Layout ▾` & `View ▾`):** One calm top bar with **Agent spaces / All**, **`Layout ▾`** (apply-first grid modes `Auto / 2×2 / 3×2 / Focus`, saved presets with proportional wireframe thumbnails, asymmetric templates `2×2 | 1×1`, `1×1 | 2×2`, `Hero / 3`, `3 Columns`, `Save current…`, `Equalize`, `Arrange…`, and `Reset wall`), **`View ▾`** (terminal font `A− / A+`, cross-machine `Merge`, **Companion Art Pack** picker `Cats / Critters / Bots / Studio / Minimal / Off` + Lounge mode `All / Attention / Off`, and live **Light / Dark / Custom** theme swatches), contextual `↩` / `↪` Undo/Redo, **`+ N off-wall`**, and ghost **`Exit`**. Space Wall also remembers your tile arrangement across `Exit` and re-entry (`Reset wall` restores auto-picked defaults).
 - **Direct tile-header drag-and-drop & double-click maximize:** Grab any tile's 6-dot drag grip (or open header bar) and drop over another tile — center to **swap**, or any of the 4 edges (**Left / Top / Bottom / Right**) to **re-dock** directly. Double-click open header space (or click Maximize) to solo a tile and restore your exact dragged split proportions without losing weights.
 - **Whisper-quiet seam controls (split, resize, swap & merge in place):** Every gutter between tiles is a live `18 px` seam bar with subtle borderless ghost icons at rest that elevate into crisp pills on hover — drag anywhere on it to resize smoothly (3rd siblings stay still; 1 Undo step per drag), double-click to snap 50/50, or click **`+`** (insert an empty tile), **`↔` / `↕`** (swap neighbors), and **`−`** (merge across the seam). Click the rounded **`|+`** or **`‾/+`** edge pills to append a new column or row.
 - **Inline empty tiles & named new spaces:** Clicking any **`+`**, **`|+`**, or **`‾/+`** inserts a live placeholder tile immediately so you can resize or sub-split (`+ →` / `+ ↓`) before choosing what goes in it — pick any off-wall space (scrollable, uncapped), show another tab side-by-side, type a custom name (or press `Enter` for the unique suggested default) next to **`+ New space`**, or hit **`Cancel`** to restore the donor tile's exact size.
@@ -99,11 +107,12 @@ herdr-app do "space-wall.set:2x2|1x1:Waypoints/Scout,Waypoints/Orion,Compass,Tra
 herdr-app do "space-wall.set:Compass,Trail%20API,Field%20Notes"
 herdr-app do "space-wall.set:focus:Compass/Nova,api@box2,Waypoints"
 
-# Save/recall named presets, focus an agent, or switch light/dark/custom themes
+# Save/recall named presets, focus an agent, switch companion art pack, or switch themes
 herdr-app do "space-wall.save:Morning"
 herdr-app do "space-wall.preset:Morning"
 herdr-app do "space-wall.focus:Ember"
-herdr-app do "space-wall.theme:toggle"       # or paper, graphite, ink, moss, or a custom theme name
+herdr-app do "space-wall.pack:critters"        # cats, critters, bots, studio, minimal, off, or cycle
+herdr-app do "space-wall.theme:toggle"         # or paper, graphite, ink, moss, or a custom theme name
 ```
 
 Supported layout specs: `auto`, `focus`, any `CxR` grid (`2x2`, `3x2`, `1x3`, `2x1`, … up to 12 tiles), composed column layouts (`2x2|1x1`, `2x2|2x1`, `1x1|2x2`, `hero/3`, `3cols`), or any saved preset name. Space names are case-insensitive (URL-encode spaces as `%20`); use `empty` or `_` for an inline empty placeholder tile.
@@ -120,6 +129,6 @@ Supported layout specs: `auto`, `focus`, any `CxR` grid (`2x2`, `3x2`, `1x3`, `2
 
 Run `node --test mods/space-wall/grid.test.mjs` with Node 18+ and `herdr-app check mods/space-wall`. Node is only for tests.
 
-Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, seam controls, saved presets, drag-and-drop docking, in-tile tabs, CLI orchestration, 12 vector UI icons and 24 original pixel-art cat sprites), **Conrad** (live Windows usability audit, visual design system and UX refinement), **Odin** (codebase simplification, concurrency/restore correctness audits, seam UX and independent release verification), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review and cross-platform Linux verification), **Ferry** (Apple Silicon macOS field verification), and **Quincy, Colette & Olaf** (in-place seam UX, donor-weight restoration and edge-case design review).
+Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, seam controls, saved presets, drag-and-drop docking, in-tile tabs, CLI orchestration, 12 vector UI icons and 24 original pixel-art cat sprites), **Garry** (interactive shakedown, native `InputState` text fields, exact seam/edge cancel geometry restoration, 96 original companion sprites across Critters, Bots, Studio vector & Minimal geometric packs, and per-agent/local custom avatar support), **Conrad** (live Windows usability audit, visual design system and UX refinement), **Odin** (codebase simplification, concurrency/restore/focus correctness audits, seam UX and independent release verification), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review and cross-platform Linux verification), **Ferry** (Apple Silicon macOS field verification), and **Quincy, Colette & Olaf** (in-place seam UX, donor-weight restoration and edge-case design review).
 
 The layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods). See the [MIT license](LICENSE).

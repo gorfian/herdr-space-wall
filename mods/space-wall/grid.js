@@ -10,6 +10,76 @@ export const STATUS_RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 
 export const CAT_BREEDS = ["matcha", "marmalade", "mochi", "lilac", "tuxedo", "calico"];
 
+export const COMPANION_PACKS = [
+  { id: "cats", label: "Cats", dockTitle: "Cat Lounge", dir: "cats", characters: ["matcha", "marmalade", "mochi", "lilac", "tuxedo", "calico"] },
+  { id: "critters", label: "Critters", dockTitle: "Critter Lounge", dir: "companions/critters", characters: ["frog", "fox", "penguin", "owl", "shiba", "axolotl"] },
+  { id: "bots", label: "Bots", dockTitle: "Bot Bay", dir: "companions/bots", characters: ["crt", "astro", "visor", "ufo", "mecha", "orb"] },
+  { id: "studio", label: "Studio", dockTitle: "Studio Lounge", dir: "companions/studio", characters: ["sprout", "sun", "cloud", "ghost", "bot", "planet"] },
+  { id: "minimal", label: "Minimal", dockTitle: "Agent Dock", dir: "companions/minimal", characters: ["hex", "diamond", "ring", "star", "prism", "orbit"] },
+];
+
+const PACK_BY_ID = new Map(COMPANION_PACKS.map((p) => [p.id, p]));
+const CHARACTER_LOOKUP = new Map();
+for (const pack of COMPANION_PACKS) {
+  for (const ch of pack.characters) {
+    CHARACTER_LOOKUP.set(ch, { pack, character: ch });
+    CHARACTER_LOOKUP.set(`${pack.id}/${ch}`, { pack, character: ch });
+  }
+}
+
+export function normalizePack(raw, legacyCats = true) {
+  if (typeof raw === "string") {
+    const key = raw.trim().toLowerCase();
+    if (key === "off" || key === "none") return "off";
+    if (PACK_BY_ID.has(key)) return key;
+  }
+  return legacyCats === false ? "off" : "cats";
+}
+
+export function packMeta(packId) {
+  return PACK_BY_ID.get(packId) ?? COMPANION_PACKS[0];
+}
+
+export function sanitizeAvatarPath(raw) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.trim().replace(/\\/g, "/");
+  if (!cleaned || cleaned.length > 80 || cleaned.includes("..") || cleaned.includes(":")) return "";
+  if (!/^avatars\/[a-z0-9][a-z0-9._/-]*\.(?:png|jpe?g|webp|svg)$/i.test(cleaned)) return "";
+  return cleaned;
+}
+
+export function resolveCompanionAvatar({ pack = "cats", breed = "marmalade", status = "idle", avatarLabel = "", isRemote = false, wallId = "space-wall" } = {}) {
+  const normPack = normalizePack(pack, true);
+  if (normPack === "off") return null;
+  const st = catStateFor(status);
+  const rawAvatar = typeof avatarLabel === "string" ? avatarLabel.trim() : "";
+  if (rawAvatar) {
+    if (!isRemote) {
+      const customPath = sanitizeAvatarPath(rawAvatar);
+      if (customPath) return { kind: "custom", path: customPath, state: st };
+    }
+    const hit = CHARACTER_LOOKUP.get(rawAvatar.toLowerCase());
+    if (hit) {
+      return {
+        kind: "builtin",
+        pack: hit.pack.id,
+        character: hit.character,
+        path: `mods/${wallId}/${hit.pack.dir}/${hit.character}-${st}.svg`,
+      };
+    }
+  }
+  const meta = packMeta(normPack);
+  const breedIdx = CAT_BREEDS.indexOf(String(breed));
+  const idx = breedIdx >= 0 ? breedIdx : Math.abs(Math.trunc(Number(breed) || 0)) % meta.characters.length;
+  const character = meta.characters[idx] ?? meta.characters[0];
+  return {
+    kind: "builtin",
+    pack: meta.id,
+    character,
+    path: `mods/${wallId}/${meta.dir}/${character}-${st}.svg`,
+  };
+}
+
 const COLOR_TO_BREED = {
   ansi6: "matcha",
   "#1b8a7e": "matcha",
@@ -43,7 +113,7 @@ export function machineLabel(machine) {
   return machine ? String(machine) : "local";
 }
 
-// Only display the two labels explicitly offered to the wall. Addresses include
+// Only display the labels explicitly offered to the wall. Addresses include
 // the peer prefix, so two machines can both have a terminal called t1.
 export function wallLabels(terminals) {
   const labels = new Map();
@@ -53,7 +123,12 @@ export function wallLabels(terminals) {
   for (const t of terminals) {
     const name = clean(t.labels?.["space-wall.name"], 40);
     const info = clean(t.labels?.["space-wall.info"], 100);
-    if (t.address && (name || info)) labels.set(t.address, { name, info });
+    const avatar = clean(t.labels?.["space-wall.avatar"], 80);
+    if (t.address && (name || info || avatar)) {
+      const entry = { name, info };
+      if (avatar) entry.avatar = avatar;
+      labels.set(t.address, entry);
+    }
   }
   return labels;
 }
@@ -438,6 +513,7 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
         name: slot.name || "New tile",
         empty: true,
         donorKey: slot.donorKey ?? null,
+        restoreWeights: slot.restoreWeights ?? null,
         spaceId: null,
         spaceIds: [],
         terminal: null,
@@ -780,12 +856,14 @@ export function findSpawnedTerminal(pending, spaceList, paneList, agentList, now
   const items = terminalsForSpace(targetSpace, paneList, agentList);
   const spawned = items.find((it) => it.terminal && !before.has(it.terminal));
   if (!spawned) return null;
-  return {
+  const res = {
     kind: "tab",
     slotIdx: Number(pending.slotIdx),
     spaceId: targetSpace.id,
     terminal: spawned.terminal,
   };
+  if (typeof pending.slotKey === "string" && pending.slotKey) res.slotKey = pending.slotKey;
+  return res;
 }
 
 /** Return true if any wall slot references a terminal that no longer exists in live spaces/panes/agents. */
@@ -1076,7 +1154,7 @@ export function moveLeafInTree(tree, fromLeafId, targetLeafId, side) {
   return { ok: true, tree: next };
 }
 
-export function makeEmptySlot(slots = [], { donorKey = null } = {}) {
+export function makeEmptySlot(slots = [], { donorKey = null, restoreWeights = null } = {}) {
   const used = new Set((slots ?? []).map((s) => slotKeyOf(s)));
   let i = 1;
   while (used.has(`empty:e${i}`)) i++;
@@ -1085,6 +1163,7 @@ export function makeEmptySlot(slots = [], { donorKey = null } = {}) {
     name: "New tile",
     empty: true,
     donorKey: donorKey ?? null,
+    restoreWeights: restoreWeights ?? null,
     spaceId: null,
     spaceIds: [],
     terminal: null,
@@ -1093,10 +1172,14 @@ export function makeEmptySlot(slots = [], { donorKey = null } = {}) {
 
 /**
  * Remove `leafId` and collapse its parent run so neighboring tiles seamlessly expand (merge).
- * Returns the removed child's weight directly to `donorKey` (if a sibling) or an adjacent sibling
- * so unrelated siblings in 3+ child runs keep their exact original proportions.
+ * Restores removed weight using `restoreWeights` when present:
+ * - `{ mode: "proportional" }` (outer-edge append): drops the leaf so remaining siblings re-normalize
+ *   back to their exact pre-append ratios.
+ * - `{ mode: "pair", leftId, rightId, leftShare, rightShare }` (seam insert): returns weight to both
+ *   original neighboring nodes (leaves or sub-runs) in their carved proportions, leaving other siblings intact.
+ * Otherwise falls back to `donorKey` (if a sibling) or an adjacent sibling.
  */
-export function removeLeafInTree(tree, leafId, { donorKey = null } = {}) {
+export function removeLeafInTree(tree, leafId, { donorKey = null, restoreWeights = null } = {}) {
   const leaves = listTreeLeaves(tree);
   if (leaves.length <= 1) return { ok: false, reason: "last" };
   const copy = cloneSplitTree(tree);
@@ -1104,16 +1187,36 @@ export function removeLeafInTree(tree, leafId, { donorKey = null } = {}) {
   if (!hit || hit.node.kind !== "leaf" || !hit.parent) return { ok: false, reason: "missing" };
   const parent = hit.parent;
   const removedWeight = hit.node.weight > 0 ? hit.node.weight : 0;
-  let recipient = null;
-  if (donorKey) {
-    recipient = parent.children.find((ch, i) => i !== hit.index && ch.kind === "leaf" && ch.slotKey === donorKey) ?? null;
+
+  if (restoreWeights?.mode === "proportional") {
+    // Let normalizeSplitTree restore all remaining siblings' exact relative proportions.
+  } else if (restoreWeights?.mode === "pair" && removedWeight > 0) {
+    const leftChild = parent.children.find((ch, i) => i !== hit.index && ch.id === restoreWeights.leftId) ?? null;
+    const rightChild = parent.children.find((ch, i) => i !== hit.index && ch.id === restoreWeights.rightId) ?? null;
+    const leftShare = Number(restoreWeights.leftShare) > 0 ? Number(restoreWeights.leftShare) : 0;
+    const rightShare = Number(restoreWeights.rightShare) > 0 ? Number(restoreWeights.rightShare) : 0;
+    if (leftChild && rightChild && leftShare + rightShare > 0) {
+      const backLeft = Math.round((removedWeight * leftShare) / (leftShare + rightShare));
+      const backRight = Math.max(0, removedWeight - backLeft);
+      leftChild.weight = (leftChild.weight > 0 ? leftChild.weight : 0) + backLeft;
+      rightChild.weight = (rightChild.weight > 0 ? rightChild.weight : 0) + backRight;
+    } else {
+      const fallback = leftChild ?? rightChild ?? parent.children[hit.index - 1] ?? parent.children[hit.index + 1] ?? null;
+      if (fallback) fallback.weight = (fallback.weight > 0 ? fallback.weight : 0) + removedWeight;
+    }
+  } else {
+    let recipient = null;
+    if (donorKey) {
+      recipient = parent.children.find((ch, i) => i !== hit.index && ch.kind === "leaf" && ch.slotKey === donorKey) ?? null;
+    }
+    if (!recipient) {
+      recipient = parent.children[hit.index - 1] ?? parent.children[hit.index + 1] ?? null;
+    }
+    if (recipient && removedWeight > 0) {
+      recipient.weight = (recipient.weight > 0 ? recipient.weight : 0) + removedWeight;
+    }
   }
-  if (!recipient) {
-    recipient = parent.children[hit.index - 1] ?? parent.children[hit.index + 1] ?? null;
-  }
-  if (recipient && removedWeight > 0) {
-    recipient.weight = (recipient.weight > 0 ? recipient.weight : 0) + removedWeight;
-  }
+
   parent.children.splice(hit.index, 1);
   const next = normalizeSplitTree(collapseSplitTree(copy));
   return { ok: true, tree: next };
@@ -1131,19 +1234,34 @@ export function insertLeafAtSeam(tree, runId, index, newSlotKey) {
   }
   const a = run.children[index];
   const b = run.children[index + 1];
-  const pairWeight = (a.weight > 0 ? a.weight : 1) + (b.weight > 0 ? b.weight : 1);
+  const origA = a.weight > 0 ? a.weight : 1;
+  const origB = b.weight > 0 ? b.weight : 1;
+  const pairWeight = origA + origB;
   // Carve a fair 1/3 share from the adjacent pair (leaving any 3rd sibling untouched!)
-  const takeA = Math.max(1, Math.round(a.weight / 3));
-  const takeB = Math.max(1, Math.round(b.weight / 3));
-  a.weight = Math.max(1, a.weight - takeA);
-  b.weight = Math.max(1, b.weight - takeB);
+  const takeA = Math.max(1, Math.round(origA / 3));
+  const takeB = Math.max(1, Math.round(origB / 3));
+  a.weight = Math.max(1, origA - takeA);
+  b.weight = Math.max(1, origB - takeB);
+  const actualTakeA = Math.max(1, origA - a.weight);
+  const actualTakeB = Math.max(1, origB - b.weight);
   const insertedWeight = Math.max(1, pairWeight - a.weight - b.weight);
   const leafId = nextSplitId(copy, "l");
   const leaf = makeSplitLeaf(newSlotKey, insertedWeight, leafId);
   run.children.splice(index + 1, 0, leaf);
   const next = normalizeSplitTree(collapseSplitTree(copy));
   if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
-  return { ok: true, tree: next, leafId };
+  return {
+    ok: true,
+    tree: next,
+    leafId,
+    restoreWeights: {
+      mode: "pair",
+      leftId: a.id,
+      rightId: b.id,
+      leftShare: actualTakeA,
+      rightShare: actualTakeB,
+    },
+  };
 }
 
 /** Append a new leaf onto the outer edge (`right` or `bottom`) of the entire wall tree. */
@@ -1172,7 +1290,7 @@ export function insertLeafAtOuterEdge(tree, side, newSlotKey) {
     next = normalizeSplitTree(collapseSplitTree(makeSplitRun(wantDir, before ? [leaf, existing] : [existing, leaf], SPLIT_UNIT, runId)));
   }
   if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
-  return { ok: true, tree: next, leafId };
+  return { ok: true, tree: next, leafId, restoreWeights: { mode: "proportional" } };
 }
 
 /** Swap adjacent siblings `children[index]` and `children[index + 1]` inside `runId`. */
@@ -2121,9 +2239,10 @@ export function suggestUniqueSpaceName(spaceList, cwdOrHint = "") {
   if (!base || /^[a-z]:$/i.test(base)) base = "space";
   base = base.slice(0, 26).trim() || "space";
   if (!taken.has(normalizeSpaceName(base))) return base;
+  const stem = base.replace(/\s+\d+$/, "").trim() || base;
   let n = 2;
-  while (taken.has(normalizeSpaceName(`${base} ${n}`))) n++;
-  return `${base} ${n}`;
+  while (taken.has(normalizeSpaceName(`${stem} ${n}`))) n++;
+  return `${stem} ${n}`;
 }
 
 /**

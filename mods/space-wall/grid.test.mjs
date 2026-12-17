@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  COMPANION_PACKS,
   MAX_SPLIT_DEPTH,
   WALL_TEMPLATES,
   applySpaceSwap,
@@ -47,6 +48,8 @@ import {
   moveSlot,
   nextAttentionTarget,
   normalizeDensity,
+  normalizePack,
+  packMeta,
   parseWallCommand,
   pickOuterPlusHostSeams,
   pickSpaceTerminals,
@@ -59,9 +62,11 @@ import {
   removeSlot,
   replaceLeafSlotKey,
   resizeTreePair,
+  resolveCompanionAvatar,
   resolveSnapshotToLive,
   resolveSpaceSpecList,
   rowSizes,
+  sanitizeAvatarPath,
   slotOwnsSpace,
   splitTreeDepth,
   suggestUniqueSpaceName,
@@ -1037,6 +1042,8 @@ test("suggestUniqueSpaceName produces readable case-insensitively unique default
     { id: "s3", name: "space", machine: "" },
   ];
   assert.equal(suggestUniqueSpaceName(spaces, "D:\\work\\ops\\"), "ops 3");
+  assert.equal(suggestUniqueSpaceName(spaces, "ops 2"), "ops 3");
+  assert.equal(suggestUniqueSpaceName(spaces, "ops 4"), "ops 4");
   assert.equal(suggestUniqueSpaceName(spaces, "/home/dev/sandbox"), "sandbox");
   assert.equal(suggestUniqueSpaceName(spaces, "C:\\"), "space 2");
   assert.equal(suggestUniqueSpaceName(spaces, ""), "space 2");
@@ -1130,4 +1137,189 @@ test("nextAttentionTarget prioritizes blocked over done and pillBudgetForWidth s
   assert.ok(pillBudgetForWidth(790) >= 4 && pillBudgetForWidth(790) <= 6);
   assert.ok(pillBudgetForWidth(1400) > pillBudgetForWidth(790));
   assert.ok(pillBudgetForWidth(790, { merged: true }) <= pillBudgetForWidth(790, { merged: false }));
+});
+
+test("cancelling a seam-inserted empty tile restores exact pre-split weights for both neighbors and sub-runs", () => {
+  // 50/50 row -> insert at seam -> cancel -> exact 500/500 (not 667/333)
+  const slots2 = [
+    { key: "name:a", name: "a", spaceId: "s1", spaceIds: ["s1"], terminal: "t1" },
+    { key: "name:b", name: "b", spaceId: "s2", spaceIds: ["s2"], terminal: "t2" },
+  ];
+  const base50 = buildSplitTreeFromSlots(slots2, { density: "auto" });
+  const ins50 = insertLeafAtSeam(base50, base50.id, 0, "empty:e1");
+  assert.equal(ins50.ok, true);
+  // Ensure reconcileSlots preserves restoreWeights on empty tiles
+  const emptyWithRestore = makeEmptySlot(slots2, { restoreWeights: ins50.restoreWeights });
+  const reconciledEmpty = reconcileSlots([emptyWithRestore], [], [], [])[0];
+  assert.deepEqual(reconciledEmpty.restoreWeights, ins50.restoreWeights);
+  const rem50 = removeLeafInTree(ins50.tree, ins50.leafId, { restoreWeights: reconciledEmpty.restoreWeights });
+  assert.equal(rem50.ok, true);
+  assert.deepEqual(rem50.tree.children.map((c) => c.weight), [500, 500]);
+
+  // 70/30 row -> insert at seam -> cancel -> exact 700/300
+  const base70 = resizeTreePair(base50, base50.id, 0, 200).tree;
+  const w70 = base70.children.map((c) => c.weight);
+  const ins70 = insertLeafAtSeam(base70, base70.id, 0, "empty:e1");
+  assert.equal(ins70.ok, true);
+  const rem70 = removeLeafInTree(ins70.tree, ins70.leafId, { restoreWeights: ins70.restoreWeights });
+  assert.equal(rem70.ok, true);
+  assert.deepEqual(rem70.tree.children.map((c) => c.weight), w70);
+
+  // 3-sibling run [500, 300, 200] -> insert between 0 & 1 -> cancel -> exact [500, 300, 200]
+  const slots3 = [...slots2, { key: "name:c", name: "c", spaceId: "s3", spaceIds: ["s3"], terminal: "t3" }];
+  const base3 = buildSplitTreeFromSlots(slots3, { density: "auto" });
+  const w3 = base3.children.map((c) => c.weight);
+  const ins3 = insertLeafAtSeam(base3, base3.id, 0, "empty:e1");
+  assert.equal(ins3.ok, true);
+  const rem3 = removeLeafInTree(ins3.tree, ins3.leafId, { restoreWeights: ins3.restoreWeights });
+  assert.equal(rem3.ok, true);
+  assert.deepEqual(rem3.tree.children.map((c) => c.weight), w3);
+
+  // 2x2 grid (rows are sub-runs!) -> insert empty row between row 0 and row 1 -> cancel -> exact 500/500 rows
+  const slots4 = [
+    ...slots3,
+    { key: "name:d", name: "d", spaceId: "s4", spaceIds: ["s4"], terminal: "t4" },
+  ];
+  const base4 = buildSplitTreeFromSlots(slots4, { density: "2x2" });
+  const rowWBefore = base4.children.map((c) => c.weight);
+  const ins4 = insertLeafAtSeam(base4, base4.id, 0, "empty:e1");
+  assert.equal(ins4.ok, true);
+  const rem4 = removeLeafInTree(ins4.tree, ins4.leafId, { restoreWeights: ins4.restoreWeights });
+  assert.equal(rem4.ok, true);
+  assert.deepEqual(rem4.tree.children.map((c) => c.weight), rowWBefore);
+});
+
+test("cancelling an outer-edge empty tile restores exact pre-append proportions", () => {
+  const slots2 = [
+    { key: "name:a", name: "a", spaceId: "s1", spaceIds: ["s1"], terminal: "t1" },
+    { key: "name:b", name: "b", spaceId: "s2", spaceIds: ["s2"], terminal: "t2" },
+  ];
+  const base50 = buildSplitTreeFromSlots(slots2, { density: "auto" });
+  const base70 = resizeTreePair(base50, base50.id, 0, 200).tree;
+  const w70 = base70.children.map((c) => c.weight);
+
+  // Append right on existing horizontal run -> cancel -> exact 700/300 (not skewed last sibling)
+  const appR = insertLeafAtOuterEdge(base70, "right", "empty:e1");
+  assert.equal(appR.ok, true);
+  assert.equal(appR.restoreWeights?.mode, "proportional");
+  const remR = removeLeafInTree(appR.tree, appR.leafId, { restoreWeights: appR.restoreWeights });
+  assert.equal(remR.ok, true);
+  assert.deepEqual(remR.tree.children.map((c) => c.weight), w70);
+
+  // Append bottom (wraps root in a column run) -> cancel -> collapses right back to original row with exact weights
+  const appB = insertLeafAtOuterEdge(base70, "bottom", "empty:e1");
+  assert.equal(appB.ok, true);
+  const remB = removeLeafInTree(appB.tree, appB.leafId, { restoreWeights: appB.restoreWeights });
+  assert.equal(remB.ok, true);
+  assert.equal(remB.tree.dir, "row");
+  assert.deepEqual(remB.tree.children.map((c) => c.weight), w70);
+});
+
+test("findSpawnedTerminal propagates pending slotKey for stable tab binding", () => {
+  const now = 5_000;
+  const spaces = [
+    {
+      id: "sp-b",
+      name: "beta",
+      tabs: [
+        { id: "tb1", index: 1, name: "1", active: true },
+        { id: "tb2", index: 2, name: "2", active: false },
+      ],
+    },
+  ];
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "t2" },
+  ];
+  const pending = {
+    kind: "tab",
+    slotIdx: 1,
+    slotKey: "name:beta",
+    spaceId: "sp-b",
+    before: ["t1"],
+    at: now - 100,
+  };
+  const found = findSpawnedTerminal(pending, spaces, panes, [], now);
+  assert.deepEqual(found, {
+    kind: "tab",
+    slotIdx: 1,
+    slotKey: "name:beta",
+    spaceId: "sp-b",
+    terminal: "t2",
+  });
+});
+
+test("companion packs, per-agent avatar overrides, and local avatar path sanitization work cleanly", () => {
+  assert.equal(COMPANION_PACKS.length, 5);
+  assert.equal(normalizePack(undefined, true), "cats");
+  assert.equal(normalizePack(undefined, false), "off");
+  assert.equal(normalizePack("CRITTERS"), "critters");
+  assert.equal(normalizePack("studio"), "studio");
+  assert.equal(normalizePack("minimal"), "minimal");
+  assert.equal(normalizePack("none"), "off");
+  assert.equal(packMeta("bots").dockTitle, "Bot Bay");
+  assert.equal(packMeta("studio").dockTitle, "Studio Lounge");
+  assert.equal(packMeta("minimal").dockTitle, "Agent Dock");
+
+  // Built-in pack + breed resolution
+  assert.deepEqual(
+    resolveCompanionAvatar({ pack: "critters", breed: "marmalade", status: "working" }),
+    { kind: "builtin", pack: "critters", character: "fox", path: "mods/space-wall/companions/critters/fox-working.svg" },
+  );
+  assert.deepEqual(
+    resolveCompanionAvatar({ pack: "studio", breed: "lilac", status: "done" }),
+    { kind: "builtin", pack: "studio", character: "ghost", path: "mods/space-wall/companions/studio/ghost-done.svg" },
+  );
+  assert.deepEqual(
+    resolveCompanionAvatar({ pack: "minimal", breed: "matcha", status: "blocked" }),
+    { kind: "builtin", pack: "minimal", character: "hex", path: "mods/space-wall/companions/minimal/hex-blocked.svg" },
+  );
+  assert.equal(resolveCompanionAvatar({ pack: "off", breed: "calico", status: "done" }), null);
+
+  // Per-agent avatar label overrides (cross-pack short name & pack/name)
+  assert.equal(
+    resolveCompanionAvatar({ pack: "cats", breed: "calico", status: "working", avatarLabel: "astro" })?.path,
+    "mods/space-wall/companions/bots/astro-working.svg",
+  );
+  assert.equal(
+    resolveCompanionAvatar({ pack: "cats", breed: "calico", status: "idle", avatarLabel: "studio/planet" })?.path,
+    "mods/space-wall/companions/studio/planet-idle.svg",
+  );
+
+  // Local custom image files under avatars/ are allowed; traversal, absolute paths & URLs are rejected
+  assert.equal(sanitizeAvatarPath("avatars/paul.png"), "avatars/paul.png");
+  assert.equal(sanitizeAvatarPath("avatars/team/wizard.svg"), "avatars/team/wizard.svg");
+  assert.equal(sanitizeAvatarPath("avatars\\crew\\fox.webp"), "avatars/crew/fox.webp");
+  assert.equal(sanitizeAvatarPath("../secret.png"), "");
+  assert.equal(sanitizeAvatarPath("avatars/../keys.json"), "");
+  assert.equal(sanitizeAvatarPath("C:\\Users\\demo\\pic.png"), "");
+  assert.equal(sanitizeAvatarPath("https://example.com/pic.png"), "");
+  assert.equal(sanitizeAvatarPath("avatars/script.js"), "");
+  assert.deepEqual(
+    resolveCompanionAvatar({ pack: "cats", breed: "calico", status: "working", avatarLabel: "avatars/custom.png" }),
+    { kind: "custom", path: "avatars/custom.png", state: "working" },
+  );
+  // Remote peer terminals cannot trigger local-only avatar files (prevents missing/wrong-host image loads),
+  // while built-in companion names remain portable across peers
+  assert.equal(
+    resolveCompanionAvatar({ pack: "bots", breed: "mochi", status: "done", avatarLabel: "avatars/custom.png", isRemote: true })?.path,
+    "mods/space-wall/companions/bots/visor-done.svg",
+  );
+  assert.equal(
+    resolveCompanionAvatar({ pack: "cats", breed: "calico", status: "done", avatarLabel: "owl", isRemote: true })?.path,
+    "mods/space-wall/companions/critters/owl-done.svg",
+  );
+  // Invalid avatar label falls back gracefully to the active pack's breed sprite
+  assert.equal(
+    resolveCompanionAvatar({ pack: "bots", breed: "mochi", status: "done", avatarLabel: "../evil.png" })?.path,
+    "mods/space-wall/companions/bots/visor-done.svg",
+  );
+
+  // wallLabels reads space-wall.avatar while keeping legacy { name, info } shape when absent
+  const labels = wallLabels([
+    { address: "t1", labels: { "space-wall.name": "Nova", "space-wall.avatar": "fox" } },
+    { address: "t2", labels: { "space-wall.name": "Ember" } },
+  ]);
+  assert.deepEqual(labels.get("t1"), { name: "Nova", info: "", avatar: "fox" });
+  assert.deepEqual(labels.get("t2"), { name: "Ember", info: "" });
 });

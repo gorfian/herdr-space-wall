@@ -10,7 +10,7 @@
 // Pure JS + local vector pixel-art SVGs, zero network/exec.
 
 import { View, div, image, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import {
   agents,
   checking,
@@ -34,6 +34,7 @@ import {
   window,
 } from "herdr";
 import {
+  COMPANION_PACKS,
   DEFAULT_FONT_SIZE,
   MAX_FONT_SIZE,
   MIN_FONT_SIZE,
@@ -84,6 +85,8 @@ import {
   moveSlot,
   nextAttentionTarget,
   normalizeDensity,
+  normalizePack,
+  packMeta,
   parseWallCommand,
   pickOuterPlusHostSeams,
   pickThemeName,
@@ -95,6 +98,7 @@ import {
   removeSlot,
   replaceLeafSlotKey,
   resizeTreePair,
+  resolveCompanionAvatar,
   resolveSnapshotToLive,
   resolveSpaceSpecList,
   slotKeyOf,
@@ -174,7 +178,10 @@ function startNewSpaceRequest(pendingMeta, rawDraft, fallbackName, sp, { onSubmi
     notify({ title: "Space Wall", body: "Still creating the previous tab or space — please wait a moment.", level: "info" });
     return false;
   }
-  const finalName = String(rawDraft ?? "").trim() || fallbackName;
+  const trimmed = String(rawDraft ?? "").trim();
+  const taken = new Set((sp ?? []).map((s) => String(s?.name ?? "").trim().toLowerCase()).filter(Boolean));
+  const fallback = String(fallbackName ?? "").trim();
+  const finalName = trimmed || (fallback && !taken.has(fallback.toLowerCase()) ? fallback : suggestUniqueSpaceName(sp, fallback));
   const beforeSpaces = (sp ?? []).map((s) => s.id);
   setShared(PENDING_TAB_KEY, {
     kind: "space",
@@ -189,48 +196,29 @@ function startNewSpaceRequest(pendingMeta, rawDraft, fallbackName, sp, { onSubmi
   return true;
 }
 
-function handleNewSpaceKey(e, view, cx, { onSubmit, onEscape } = {}) {
-  const draft = typeof view?.newSpaceName === "string" ? view.newSpaceName : "";
-  if (e.key === "escape") {
-    if (onEscape) onEscape();
-    return true;
+function defaultNewSpacePlaceholder() {
+  const sp = spaces();
+  const saved = shared(STATE_KEY);
+  return suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(saved?.slots ?? [], sp));
+}
+
+function readInputDraft(input, fallback = "") {
+  if (!input) return fallback;
+  try {
+    return String(input.value() ?? "");
+  } catch {
+    return fallback;
   }
-  if (e.key === "enter") {
-    if (onSubmit) attempt(onSubmit);
-    return true;
-  }
-  if (e.key === "backspace") {
-    if (view) {
-      view.newSpaceName = e.ctrl || e.meta ? "" : [...draft].slice(0, -1).join("");
-      cx.notify();
-    }
-    return true;
-  }
-  if (e.ctrl && String(e.key).toLowerCase() === "u") {
-    if (view) {
-      view.newSpaceName = "";
-      cx.notify();
-    }
-    return true;
-  }
-  if (typeof e.key === "string" && e.key.length === 1 && !e.ctrl && !e.meta && !e.alt) {
-    if (view && [...draft].length < 32) {
-      view.newSpaceName = draft + e.key;
-      cx.notify();
-    }
-    return true;
-  }
-  return false;
 }
 
 function renderNewSpaceBar({
   idPrefix,
-  draft,
+  input = null,
+  draft = "",
   placeholder,
-  active,
+  active = false,
   pending = false,
   t,
-  onFocus,
   onClear,
   onSubmit,
   width = null,
@@ -250,20 +238,17 @@ function renderNewSpaceBar({
     .border(1)
     .border_color(active ? t.accent : t.border)
     .items_center()
-    .cursor_text()
     .tooltip(`Type a name or press Enter for "${placeholder}"`)
-    .on_mouse_down("left", (_e, downCx) => {
-      downCx.stop_propagation();
-      if (onFocus) onFocus();
-    })
     .child(
-      div()
-        .flex_1()
-        .min_w(0)
-        .truncate()
-        .text_size(12)
-        .text_color(draft ? t.foreground : t.dim)
-        .child(draft ? `${draft}${active ? "▏" : ""}` : `${placeholder}${active ? "▏" : ""}`),
+      input
+        ? Input.new(input).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground)
+        : div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(12)
+            .text_color(draft ? t.foreground : t.dim)
+            .child(draft || placeholder),
     )
     .when(Boolean(draft), (el) =>
       el.child(
@@ -281,7 +266,7 @@ function renderNewSpaceBar({
           .on_mouse_down("left", stop)
           .on_click((_e, clickCx) => {
             clickCx.stop_propagation();
-            if (onClear) onClear();
+            if (onClear) onClear(clickCx);
           })
           .child(wallIcon("close", 10)),
       ),
@@ -340,8 +325,35 @@ function spaceColorInfo(space) {
   return { hex: STRONG[key], breed: breedForColor(key, fallbackIdx) };
 }
 
-function catSpritePath(breed, status) {
-  return `mods/${WALL_ID}/cats/${breed}-${catStateFor(status)}.svg`;
+function companionAvatarEl(breed, status, size = 22, { pack = null, avatarLabel = "", isRemote = false } = {}) {
+  const activePack = pack ?? getPrefs().pack;
+  const res = resolveCompanionAvatar({ pack: activePack, breed, status, avatarLabel, isRemote, wallId: WALL_ID });
+  if (!res) return null;
+  const img = image(res.path).w(size).h(size).flex_none();
+  if (res.kind !== "custom") return img;
+  const t = theme();
+  const st = res.state;
+  const badgeColor = st === "blocked" ? t.blocked : st === "working" ? t.working : st === "done" ? t.done : null;
+  const radius = Math.max(4, Math.round(size / 4));
+  return div()
+    .relative()
+    .w(size)
+    .h(size)
+    .flex_none()
+    .child(img.rounded(radius))
+    .when(Boolean(badgeColor), (el) =>
+      el.child(
+        div()
+          .absolute()
+          .right(-1)
+          .bottom(-1)
+          .size(Math.max(6, Math.round(size * 0.3)))
+          .rounded(99)
+          .bg(badgeColor)
+          .border(1)
+          .border_color(t.background),
+      ),
+    );
 }
 
 function wallIcon(name, size = 14) {
@@ -399,21 +411,38 @@ function getPrefs() {
   const raw = shared(PREFS_KEY) ?? {};
   const density = normalizeDensity(raw.density ?? raw.maxTiles);
   const loungeMode = raw.loungeMode === "attention" || raw.loungeMode === "off" ? raw.loungeMode : "all";
+  const pack = normalizePack(raw.pack, raw.cats !== false);
+  const lastPack = normalizePack(raw.lastPack, true);
   return {
     fontSize: clampFontSize(raw.fontSize ?? DEFAULT_FONT_SIZE),
     filter: raw.filter === "all" ? "all" : "agents",
     density,
-    cats: raw.cats !== false,
+    pack,
+    lastPack: lastPack === "off" ? "cats" : lastPack,
+    cats: pack !== "off",
     loungeMode,
     merge: raw.merge !== false,
   };
 }
 
 function setPrefs(patch) {
-  const next = { ...getPrefs(), ...patch };
+  const cur = getPrefs();
+  const next = { ...cur, ...patch };
+  if (patch.pack !== undefined) {
+    next.pack = normalizePack(patch.pack, true);
+    next.cats = next.pack !== "off";
+    if (next.pack !== "off") next.lastPack = next.pack;
+  } else if (patch.cats !== undefined) {
+    next.cats = Boolean(patch.cats);
+    next.pack = next.cats ? (cur.lastPack || "cats") : "off";
+  } else {
+    next.pack = normalizePack(next.pack, next.cats !== false);
+    next.cats = next.pack !== "off";
+  }
+  next.lastPack = normalizePack(next.lastPack, true);
+  if (next.lastPack === "off") next.lastPack = "cats";
   next.fontSize = clampFontSize(next.fontSize);
   next.density = normalizeDensity(next.density);
-  next.cats = next.cats !== false;
   next.loungeMode = next.loungeMode === "attention" || next.loungeMode === "off" ? next.loungeMode : "all";
   next.merge = next.merge !== false;
   setShared(PREFS_KEY, next);
@@ -1129,7 +1158,10 @@ function removeTileFromWall(leafId, label = null) {
   const targetLeaf = listTreeLeaves(synced).find((l) => l.id === leafId);
   if (!targetLeaf) return false;
   const targetSlot = saved.slots.find((s) => slotKeyOf(s) === targetLeaf.slotKey);
-  const removed = removeLeafInTree(synced, leafId, { donorKey: targetSlot?.donorKey ?? null });
+  const removed = removeLeafInTree(synced, leafId, {
+    donorKey: targetSlot?.donorKey ?? null,
+    restoreWeights: targetSlot?.restoreWeights ?? null,
+  });
   if (!removed.ok) return false;
   const nextSlots = saved.slots.filter((s) => slotKeyOf(s) !== targetLeaf.slotKey);
   if (!nextSlots.length) return false;
@@ -1152,8 +1184,8 @@ function spawnEmptyAtSeam(runId, index) {
   const hit = findSplitNode(synced, runId);
   const donorChild = hit?.node?.kind === "run" ? hit.node.children?.[index] : null;
   const donorKey = donorChild?.kind === "leaf" ? donorChild.slotKey : null;
-  const emptySlot = makeEmptySlot(saved.slots, { donorKey });
-  const inserted = insertLeafAtSeam(synced, runId, index, emptySlot.key);
+  const probeSlot = makeEmptySlot(saved.slots, { donorKey });
+  const inserted = insertLeafAtSeam(synced, runId, index, probeSlot.key);
   if (!inserted.ok) {
     const msg =
       inserted.reason === "limit"
@@ -1162,6 +1194,7 @@ function spawnEmptyAtSeam(runId, index) {
     notify({ title: "Space Wall", body: msg, level: "warning" });
     return false;
   }
+  const emptySlot = { ...probeSlot, restoreWeights: inserted.restoreWeights ?? null };
   applyWallSlots([...saved.slots, emptySlot], {
     focusTerminal: focused()?.terminal,
     preserveWeights: false,
@@ -1178,8 +1211,8 @@ function spawnEmptyAtOuterEdge(side) {
   const liveTree = layout();
   if (!saved?.slots?.length || !findNode(liveTree, WALL_ID)) return false;
   const synced = currentSyncedTree(saved, liveTree);
-  const emptySlot = makeEmptySlot(saved.slots);
-  const inserted = insertLeafAtOuterEdge(synced, side, emptySlot.key);
+  const probeSlot = makeEmptySlot(saved.slots);
+  const inserted = insertLeafAtOuterEdge(synced, side, probeSlot.key);
   if (!inserted.ok) {
     const msg =
       inserted.reason === "limit"
@@ -1188,6 +1221,7 @@ function spawnEmptyAtOuterEdge(side) {
     notify({ title: "Space Wall", body: msg, level: "warning" });
     return false;
   }
+  const emptySlot = { ...probeSlot, restoreWeights: inserted.restoreWeights ?? null };
   applyWallSlots([...saved.slots, emptySlot], {
     focusTerminal: focused()?.terminal,
     preserveWeights: false,
@@ -1730,7 +1764,17 @@ function applySpawned(found) {
     applyWallSlots(next, { focusTerminal: found.terminal, preserveWeights: found.slotTarget !== "add", maximizedKey: null, undoLabel: "add new space" });
     return;
   }
-  const idx = found.slotIdx;
+  let idx = -1;
+  if (found.slotKey) {
+    idx = saved.slots.findIndex((s) => slotKeyOf(s) === found.slotKey && slotOwnsSpace(s, found.spaceId));
+  } else {
+    const rawIdx = found.slotIdx;
+    if (rawIdx >= 0 && rawIdx < saved.slots.length && slotOwnsSpace(saved.slots[rawIdx], found.spaceId)) {
+      idx = rawIdx;
+    } else {
+      idx = saved.slots.findIndex((s) => slotOwnsSpace(s, found.spaceId));
+    }
+  }
   if (idx >= 0 && idx < saved.slots.length) {
     const next = switchCardTerminal(saved.slots, idx, found.terminal);
     applyWallSlots(next, { focusTerminal: found.terminal, preserveWeights: true });
@@ -1891,6 +1935,27 @@ function dispatchWallCommand(rawCmd) {
   }
   if (parsed.name === "theme") {
     switchWallTheme(parsed.arg || "toggle");
+    return;
+  }
+  if (parsed.name === "pack") {
+    const arg = String(parsed.arg ?? "").trim().toLowerCase();
+    if (!arg || arg === "next" || arg === "cycle") {
+      const cur = getPrefs().pack;
+      const idx = COMPANION_PACKS.findIndex((x) => x.id === cur);
+      const nextPack = COMPANION_PACKS[(idx + 1) % COMPANION_PACKS.length].id;
+      refreshWallFromPrefs({ pack: nextPack });
+      return;
+    }
+    const target = normalizePack(arg, null);
+    if (arg === "off" || arg === "none" || COMPANION_PACKS.some((x) => x.id === arg)) {
+      refreshWallFromPrefs({ pack: target });
+    } else {
+      notify({
+        title: "Space Wall",
+        body: `Unknown companion pack "${parsed.arg}". Try: ${COMPANION_PACKS.map((x) => x.id).join(", ")}, or off.`,
+        level: "warning",
+      });
+    }
   }
 }
 
@@ -1918,6 +1983,7 @@ const COMMANDS = {
     }
   },
   cats: () => refreshWallFromPrefs({ cats: !getPrefs().cats }),
+  pack: () => dispatchWallCommand("pack:cycle"),
   maximize: () => toggleMaximizeForSlot(-1),
   next_attention: () => jumpToNextAttention(),
   equalize: () => equalizeWall(),
@@ -2087,7 +2153,7 @@ function renderTopBar() {
       .child(icon);
 
   const brandBadge = prefs.cats
-    ? image(catSpritePath("marmalade", blocked.length ? "blocked" : workingCount ? "working" : "done")).w(22).h(22).flex_none()
+    ? companionAvatarEl("marmalade", blocked.length ? "blocked" : workingCount ? "working" : "done", 22, { pack: prefs.pack })
     : div()
         .size(18)
         .rounded(6)
@@ -2228,7 +2294,7 @@ function renderTopBar() {
             "wall-view-menu",
             [div().child("View"), div().text_size(11).text_color(t.dim).child("▾")],
             (e) => openViewPopup(e?.position ?? null),
-            { tip: "Font size, cross-machine Merge, Pixel Cats, Cat Lounge, and Theme" },
+            { tip: "Font size, cross-machine Merge, Companion art packs, Lounge, and Theme" },
           ),
         )
         .when(canUndo, (el) =>
@@ -2290,7 +2356,7 @@ function renderTopBar() {
     );
 }
 
-function renderCardHeader(view, p, cx) {
+function renderCardHeader(view, p) {
   const t = theme();
   const dark = isDarkHex(t.background);
   const prefs = getPrefs();
@@ -2373,14 +2439,14 @@ function renderCardHeader(view, p, cx) {
     applyWallSlots(next, { focusTerminal: termAddr, preserveWeights: true });
   };
 
-  const renderTabPill = (item, pillKey, nameCounts, maxLen) => {
+  const renderTabPill = (item, pillKey, nameCounts, maxLen, showElapsed = true) => {
     const selected = item.terminal === p.terminal;
     const iconEl = programIcon(t, item.program);
     const rawLabel = (nameCounts.get(item.tabName) ?? 0) > 1 ? `${item.tabName} #${item.tabIndex}` : item.tabName;
     const chars = [...rawLabel];
     const label = chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("")}…` : rawLabel;
     const fullElapsed = item.isAgent ? formatElapsed(item.since, now) : "";
-    const elapsed = selected ? fullElapsed : "";
+    const elapsed = selected && showElapsed ? fullElapsed : "";
     const statusText = item.status === "blocked" ? "needs you" : item.status || "";
     const tipMeta = [statusText, fullElapsed].filter(Boolean).join(" · ");
     const tipBase = `${machineLabel(item.machine)} · ${item.title ? `${item.tabName} — ${item.title}` : item.tabName}${tipMeta ? ` (${tipMeta})` : ""}`;
@@ -2396,7 +2462,8 @@ function renderCardHeader(view, p, cx) {
       .gap(4)
       .rounded(6)
       .items_center()
-      .flex_none()
+      .when(selected, (el) => el.min_w(0))
+      .when(!selected, (el) => el.flex_none())
       .cursor_pointer()
       .text_size(12)
       .when(selected, (el) => el.bg(t.selected).text_color(t.foreground).font_medium().border(1).border_color(t.border))
@@ -2426,7 +2493,7 @@ function renderCardHeader(view, p, cx) {
           .child(statusBadge(t, item.status, true))
           .when(Boolean(iconEl), (el) => el.child(iconEl)),
       )
-      .child(label)
+      .child(div().min_w(0).truncate().child(label))
       .when(Boolean(elapsed), (el) => el.child(div().text_size(11).text_color(t.dim).child(elapsed)))
       .when(Boolean(selected && item.tabId && !item.isAgent), (el) =>
         el.child(
@@ -2457,11 +2524,14 @@ function renderCardHeader(view, p, cx) {
       ? computeTreeRects(saved.splitTree, 0, 0, gridBox.w, gridBox.h).leaves.find((l) => l.id === leafIdForWidth)
       : null;
   const tileWidthPx = isMaximized ? gridBox.w : leafRect?.w ?? gridBox.w / Math.max(1, Math.min(3, totalSlots));
+  const compactTile = tileWidthPx < 390;
+  const narrowTile = tileWidthPx < 480;
   const totalPillBudget = pillBudgetForWidth(tileWidthPx, {
     merged: isMultiMachine,
     remoteChip: !isMultiMachine && Boolean(primarySpace?.machine),
   });
-  const maxLabelLen = tileWidthPx < 520 ? 10 : tileWidthPx < 760 ? 12 : 14;
+  const maxLabelLen = compactTile ? 7 : narrowTile ? 10 : tileWidthPx < 760 ? 12 : 14;
+  const showElapsed = !narrowTile;
 
   const pickVisibleItems = (list, cap) => {
     const safeCap = Math.max(1, cap);
@@ -2494,7 +2564,7 @@ function renderCardHeader(view, p, cx) {
           .child(div().text_size(11).font_medium().text_color(mg.color).child(mg.label)),
       );
       for (let i = 0; i < shown.length; i++) {
-        tabAreaChildren.push(renderTabPill(shown[i], `wall-mpill-${slotIdx}-${gIdx}-${i}`, counts, Math.min(12, maxLabelLen)));
+        tabAreaChildren.push(renderTabPill(shown[i], `wall-mpill-${slotIdx}-${gIdx}-${i}`, counts, Math.min(12, maxLabelLen), showElapsed));
       }
       if (extra > 0) {
         tabAreaChildren.push(
@@ -2513,7 +2583,7 @@ function renderCardHeader(view, p, cx) {
     for (const it of items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
     const { shown, extra } = pickVisibleItems(items, totalPillBudget);
     for (let i = 0; i < shown.length; i++) {
-      tabAreaChildren.push(renderTabPill(shown[i], `wall-pill-${slotIdx}-${i}`, counts, maxLabelLen));
+      tabAreaChildren.push(renderTabPill(shown[i], `wall-pill-${slotIdx}-${i}`, counts, maxLabelLen, showElapsed));
     }
     if (extra > 0) {
       tabAreaChildren.push(
@@ -2563,8 +2633,11 @@ function renderCardHeader(view, p, cx) {
       .on_click(() => attempt(onClick))
       .child(label);
 
+  const activeTermAddr = activeItem?.terminal || p.terminal || "";
+  const activeAvatarLabel = labels.get(activeTermAddr)?.avatar || "";
+  const activeIsRemote = Boolean(activeItem?.machine || activeTermAddr.includes("/"));
   const spaceAvatar = prefs.cats
-    ? image(catSpritePath(breed, urgentStatus)).w(22).h(22).flex_none()
+    ? companionAvatarEl(breed, urgentStatus, 22, { pack: prefs.pack, avatarLabel: activeAvatarLabel, isRemote: activeIsRemote })
     : h_flex()
         .size(16)
         .rounded(4)
@@ -2699,9 +2772,10 @@ function renderCardHeader(view, p, cx) {
       : h_flex()
           .flex_1()
           .min_w(0)
-          .px(7)
-          .gap(5)
+          .px(compactTile ? 5 : 7)
+          .gap(compactTile ? 3 : 5)
           .items_center()
+          .overflow_hidden()
           .when(canDragTile, (el) =>
             el.child(
               h_flex()
@@ -2724,8 +2798,8 @@ function renderCardHeader(view, p, cx) {
             h_flex()
               .id(`wall-swap-${slotIdx}`)
               .h(24)
-              .px(4)
-              .gap(5)
+              .px(compactTile ? 2 : 4)
+              .gap(compactTile ? 4 : 5)
               .rounded(6)
               .items_center()
               .flex_none()
@@ -2737,7 +2811,7 @@ function renderCardHeader(view, p, cx) {
               .child(spaceAvatar)
               .child(
                 div()
-                  .max_w(115)
+                  .max_w(compactTile ? 58 : narrowTile ? 88 : 115)
                   .truncate()
                   .text_size(12)
                   .font_semibold()
@@ -2748,8 +2822,11 @@ function renderCardHeader(view, p, cx) {
               .when(Boolean(p.focusMode && slotIdx === 0 && !isMaximized), (el) =>
                 el.child(div().text_size(10).text_color(t.accent).child("★")),
               )
-              // Single-machine remote pill (color-coded) OR multi-machine dot indicator
-              .when(!isMultiMachine && Boolean(primarySpace?.machine), (el) => el.child(machineChip(primarySpace.machine, dark, true)))
+              // Single-machine remote pill (collapses to 6px dot on compact narrow tiles so action icons never clip)
+              .when(!isMultiMachine && Boolean(primarySpace?.machine) && !compactTile, (el) => el.child(machineChip(primarySpace.machine, dark, true)))
+              .when(!isMultiMachine && Boolean(primarySpace?.machine) && compactTile, (el) =>
+                el.child(div().size(6).rounded(3).flex_none().bg(machineColorHex(primarySpace.machine, dark)).tooltip(machineLabel(primarySpace.machine))),
+              )
               .when(isMultiMachine, (el) =>
                 el.child(
                   h_flex()
@@ -2892,7 +2969,13 @@ function renderCatLounge() {
       .tooltip(`${description} (${machineLabel(space?.machine)}) · ${agent.program?.name ?? agent.app ?? "agent"} · ${stateText}${elapsed ? ` (${elapsed})` : ""}`)
       .on_mouse_down("left", stop)
       .on_click(() => attempt(() => jumpToAgent(agent)))
-      .child(image(catSpritePath(breed, agent.status)).w(20).h(20).flex_none())
+      .child(
+        companionAvatarEl(breed, agent.status, 20, {
+          pack: prefs.pack,
+          avatarLabel: tag?.avatar || "",
+          isRemote: Boolean(space?.machine || String(agent.address || "").includes("/")),
+        }),
+      )
       .child(
         div()
           .text_size(12)
@@ -2937,7 +3020,7 @@ function renderCatLounge() {
         .gap(4)
         .items_center()
         .flex_none()
-        .child(div().text_size(11).font_semibold().text_color(t.muted).child("Cat Lounge"))
+        .child(div().text_size(11).font_semibold().text_color(t.muted).child(packMeta(prefs.pack).dockTitle))
         .child(modeBtn("wall-lounge-attn", "Attention", attentionOnly, "attention", "Show only agents that need attention (blocked or done)"))
         .child(modeBtn("wall-lounge-all", `All (${ag.length})`, !attentionOnly, "all", "Show all live agents across all spaces"))
         .child(div().w(1).h(12).bg(t.border)),
@@ -2962,7 +3045,7 @@ function renderCatLounge() {
     );
 }
 
-function renderSpacePicker(view, p, cx) {
+function renderSpacePicker(view, p) {
   const t = theme();
   const dark = isDarkHex(t.background);
   const prefs = getPrefs();
@@ -3047,7 +3130,7 @@ function renderSpacePicker(view, p, cx) {
         : `shell only · ${items.length} ${items.length === 1 ? "tab" : "tabs"}`;
 
     const avatar = prefs.cats
-      ? image(catSpritePath(breed, urgent)).w(28).h(28).flex_none()
+      ? companionAvatarEl(breed, urgent, 28, { pack: prefs.pack })
       : h_flex()
           .size(24)
           .rounded(6)
@@ -3131,8 +3214,8 @@ function renderSpacePicker(view, p, cx) {
     }
   }
 
-  const fallbackNewName = suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(slots, sp));
-  const newSpaceDraft = typeof view?.newSpaceName === "string" ? view.newSpaceName : "";
+  const fallbackNewName = view?.newSpacePlaceholder || suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(slots, sp));
+  const newSpaceDraft = readInputDraft(view?.newSpaceInput);
   const pendingSpawn = isPendingSpawnLive(shared(PENDING_TAB_KEY), Date.now());
   const submitNewSpaceFromPicker = () =>
     startNewSpaceRequest(
@@ -3141,20 +3224,21 @@ function renderSpacePicker(view, p, cx) {
         splitLeafId: isSplit ? p.splitLeafId : null,
         splitSide: isSplit ? p.splitSide : null,
       },
-      newSpaceDraft,
+      readInputDraft(view?.newSpaceInput),
       fallbackNewName,
-      sp,
+      spaces(),
       { onSubmitted: () => closeOverlay(p.overlay) },
     );
+  if (view) view._submitNewSpace = submitNewSpaceFromPicker;
 
   return v_flex()
     .id("space-wall-picker")
     .when(Boolean(view?.handle), (el) =>
-      el.track_focus(view.handle).on_key_down((e) => {
-        handleNewSpaceKey(e, view, cx, {
-          onSubmit: submitNewSpaceFromPicker,
-          onEscape: () => closeOverlay(p.overlay),
-        });
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          closeOverlay(p.overlay);
+        }
       }),
     )
     .size_full()
@@ -3215,6 +3299,7 @@ function renderSpacePicker(view, p, cx) {
             .child(
               renderNewSpaceBar({
                 idPrefix: "wall-picker",
+                input: view?.newSpaceInput ?? null,
                 draft: newSpaceDraft,
                 placeholder: fallbackNewName,
                 active: Boolean(view?.nameActive),
@@ -3222,22 +3307,13 @@ function renderSpacePicker(view, p, cx) {
                 t,
                 height: 28,
                 submitTip: `Create space "${newSpaceDraft.trim() || fallbackNewName}" and add it to the wall`,
-                onFocus: () => {
-                  if (view?.handle) {
-                    view.handle.focus();
+                onClear: (clickCx) => {
+                  if (view?.newSpaceInput) {
+                    view.newSpaceInput.set_value("");
+                    view.newSpaceInput.focus();
                     view.nameActive = true;
-                    cx.notify();
                   }
-                },
-                onClear: () => {
-                  if (view) {
-                    view.newSpaceName = "";
-                    if (view.handle) {
-                      view.handle.focus();
-                      view.nameActive = true;
-                    }
-                    cx.notify();
-                  }
+                  clickCx?.notify();
                 },
                 onSubmit: submitNewSpaceFromPicker,
               }),
@@ -3254,7 +3330,7 @@ function renderLauncherButton() {
   const blocked = ag.some((a) => a.status === "blocked");
   const working = ag.some((a) => a.status === "working");
   const icon = prefs.cats
-    ? image(catSpritePath("marmalade", blocked ? "blocked" : working ? "working" : "done")).w(18).h(18).flex_none()
+    ? companionAvatarEl("marmalade", blocked ? "blocked" : working ? "working" : "done", 18, { pack: prefs.pack })
     : div().text_size(13).font_semibold().text_color(blocked ? t.blocked : t.muted).child("⊞");
 
   return h_flex()
@@ -3307,7 +3383,14 @@ function renderNewTabMenu(view, p) {
       return;
     }
     const before = terminalsForSpace(targetSpace, ps, ag).map((i) => i.terminal);
-    setShared(PENDING_TAB_KEY, { kind: "tab", slotIdx, spaceId: targetSpace.id, before, at: Date.now() });
+    setShared(PENDING_TAB_KEY, {
+      kind: "tab",
+      slotIdx,
+      slotKey: slotKeyOf(slotObj),
+      spaceId: targetSpace.id,
+      before,
+      at: Date.now(),
+    });
     closeOverlay(p.overlay);
     const args = { space: targetSpace.id, focus: false };
     if (targetFolder) args.folder = targetFolder;
@@ -3441,7 +3524,7 @@ function renderNewTabMenu(view, p) {
     );
 }
 
-function renderArrangeDialog(view, p, cx) {
+function renderArrangeDialog(view, p) {
   const t = theme();
   const dark = isDarkHex(t.background);
   const prefs = getPrefs();
@@ -3540,7 +3623,7 @@ function renderArrangeDialog(view, p, cx) {
       )
       .when(Boolean(tip), (el) => el.tooltip(tip))
       .on_mouse_down("left", stop)
-      .when(!disabled, (el) => el.on_click(() => attempt(onClick)))
+      .when(!disabled, (el) => el.on_click((_e, clickCx) => attempt(() => onClick(clickCx))))
       .child(label);
 
   const renderSplitter = (runNode, index) => {
@@ -3605,7 +3688,7 @@ function renderArrangeDialog(view, p, cx) {
     const pct = Math.round(((node.weight || SPLIT_UNIT) / Math.max(1, siblingTotal)) * 100);
 
     const avatar = prefs.cats
-      ? image(catSpritePath(info.breed, info.urgent)).w(26).h(26).flex_none()
+      ? companionAvatarEl(info.breed, info.urgent, 26, { pack: prefs.pack })
       : h_flex()
           .size(22)
           .rounded(5)
@@ -3672,14 +3755,14 @@ function renderArrangeDialog(view, p, cx) {
         .hover((s) => s.bg(withAlpha(t.accent, "44")).border_color(t.accent))
         .tooltip(`Dock ${moveInfo?.name ?? "tile"} to the ${side} of ${info.name}`)
         .on_mouse_down("left", stop)
-        .on_click(() =>
+        .on_click((_e, clickCx) =>
           attempt(() => {
             const fromId = view.movingLeafId;
             const ok = moveTileInWall(fromId, node.id, side, `move ${moveInfo?.name ?? "tile"} ${side} of ${info.name}`);
             if (ok) {
               view.selectedLeafId = fromId;
               view.movingLeafId = "";
-              cx.notify();
+              clickCx.notify();
             }
           }),
         )
@@ -3715,13 +3798,13 @@ function renderArrangeDialog(view, p, cx) {
           .hover((s) => s.border_color(withAlpha(t.accent, "88"))),
       )
       .on_mouse_down("left", stop)
-      .on_click(() => {
+      .on_click((_e, clickCx) => {
         if (isMovingThis) {
           view.movingLeafId = "";
         } else if (!view.movingLeafId) {
           view.selectedLeafId = node.id;
         }
-        cx.notify();
+        clickCx.notify();
       })
       .child(
         v_flex()
@@ -3770,11 +3853,11 @@ function renderArrangeDialog(view, p, cx) {
     .bg(t.popover)
     .p(12)
     .gap(8)
-    .on_key_down((e) => {
+    .on_key_down((e, keyCx) => {
       if (e.key === "escape") {
         if (view.movingLeafId) {
           view.movingLeafId = "";
-          cx.notify();
+          keyCx.notify();
         } else {
           closeOverlay(p.overlay);
         }
@@ -3851,9 +3934,9 @@ function renderArrangeDialog(view, p, cx) {
           actionBtn(
             "wall-arr-move",
             view.movingLeafId ? "Cancel move" : "Move tile",
-            () => {
+            (clickCx) => {
               view.movingLeafId = view.movingLeafId ? "" : view.selectedLeafId;
-              cx.notify();
+              clickCx.notify();
             },
             {
               accent: Boolean(view.movingLeafId),
@@ -3883,10 +3966,10 @@ function renderArrangeDialog(view, p, cx) {
           actionBtn(
             "wall-arr-merge",
             "Remove tile",
-            () => {
+            (clickCx) => {
               removeTileFromWall(view.selectedLeafId, `remove ${selInfo.name}`);
               view.movingLeafId = "";
-              cx.notify();
+              clickCx.notify();
             },
             { danger: true, disabled: !canRemoveSel, tip: "Remove this tile from the wall (space keeps running)" },
           ),
@@ -3954,13 +4037,13 @@ function estimateRunSpanPx(tree, runId, dir, siblingsCount, prefs) {
   return Math.max(120, maxY - minY - seamBudget);
 }
 
-function renderSeamBar(view, p, cx) {
+function renderSeamBar(view, p) {
   const t = theme();
   const isRow = p.dir === "row";
   const active = Boolean(view.hovered || view.drag);
   const swapGlyph = isRow ? "↔" : "↕";
 
-  const startDrag = (e) => {
+  const startDrag = (e, eventCx) => {
     const saved = shared(STATE_KEY);
     const liveTree = layout();
     if (!saved?.slots?.length || !liveTree) return;
@@ -3987,13 +4070,13 @@ function renderSeamBar(view, p, cx) {
       lastA: startA,
       lastB: startB,
     };
-    cx.notify();
+    eventCx?.notify();
   };
 
-  const handleMove = (e) => {
+  const handleMove = (e, eventCx) => {
     if (!view.drag) return;
     if (e.pressed_button !== "left") {
-      finishDrag();
+      finishDrag(eventCx);
       return;
     }
     const curCoord = isRow ? e.position.x : e.position.y;
@@ -4015,7 +4098,7 @@ function renderSeamBar(view, p, cx) {
     run("layout.resize", { id: p.bNodeId, weight: nextB / SPLIT_UNIT });
   };
 
-  const finishDrag = () => {
+  const finishDrag = (eventCx) => {
     if (!view.drag) return;
     const moved = view.drag.pushedUndo;
     view.drag = null;
@@ -4027,7 +4110,7 @@ function renderSeamBar(view, p, cx) {
         if (synced) setShared(STATE_KEY, { ...saved, splitTree: synced });
       }
     }
-    cx.notify();
+    eventCx?.notify();
   };
 
   const onMergeClick = (e) => {
@@ -4108,10 +4191,10 @@ function renderSeamBar(view, p, cx) {
     })
     .on_mouse_down("left", (e, downCx) => {
       downCx.stop_propagation();
-      attempt(() => startDrag(e));
+      attempt(() => startDrag(e, downCx));
     })
-    .on_window_mouse_move((e) => attempt(() => handleMove(e)))
-    .on_window_mouse_up("left", () => attempt(() => finishDrag()));
+    .on_window_mouse_move((e, moveCx) => attempt(() => handleMove(e, moveCx)))
+    .on_window_mouse_up("left", (_e, upCx) => attempt(() => finishDrag(upCx)));
 
   const edgeAppendBtn = (id, isRightEdge) =>
     h_flex()
@@ -4170,7 +4253,7 @@ function renderSeamBar(view, p, cx) {
     );
 }
 
-function renderOuterEdge(view, p, cx) {
+function renderOuterEdge(view, p) {
   const t = theme();
   const isRight = p.outerEdge === "right";
 
@@ -4276,7 +4359,7 @@ function primarySpaceOfSlots(slots, sp) {
   return first ? (sp ?? []).find((x) => x.id === first.spaceId)?.name || "" : "";
 }
 
-function renderEmptyTile(view, p, cx) {
+function renderEmptyTile(view, p) {
   const t = theme();
   const dark = isDarkHex(t.background);
   const prefs = getPrefs();
@@ -4355,7 +4438,7 @@ function renderEmptyTile(view, p, cx) {
   const spaceBtn = (entry, idx) => {
     const { hex: accent, breed } = spaceColorInfo(entry.primary);
     const avatar = prefs.cats
-      ? image(catSpritePath(breed, entry.urgent)).w(20).h(20).flex_none()
+      ? companionAvatarEl(breed, entry.urgent, 20, { pack: prefs.pack })
       : h_flex()
           .size(16)
           .rounded(4)
@@ -4436,29 +4519,28 @@ function renderEmptyTile(view, p, cx) {
       .child(div().text_size(10).text_color(t.dim).child(`· ${entry.spaceName}`));
   };
 
-  const fallbackNewName = suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(slots, sp));
-  const newSpaceDraft = typeof view?.newSpaceName === "string" ? view.newSpaceName : "";
+  const fallbackNewName = view?.newSpacePlaceholder || suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(slots, sp));
+  const newSpaceDraft = readInputDraft(view?.newSpaceInput);
   const pendingSpawn = isPendingSpawnLive(shared(PENDING_TAB_KEY), Date.now());
   const submitNewSpaceFromEmpty = () =>
     startNewSpaceRequest(
       { emptyKey, leafId },
-      newSpaceDraft,
+      readInputDraft(view?.newSpaceInput),
       fallbackNewName,
-      sp,
+      spaces(),
     );
+  if (view) view._submitNewSpace = submitNewSpaceFromEmpty;
 
   return v_flex()
     .id(`wall-empty-tile-${emptyKey}`)
     .when(Boolean(view?.handle), (el) =>
-      el.track_focus(view.handle).on_key_down((e) => {
-        if (!view.nameActive) return;
-        handleNewSpaceKey(e, view, cx, {
-          onSubmit: submitNewSpaceFromEmpty,
-          onEscape: () => {
-            view.nameActive = false;
-            cx.notify();
-          },
-        });
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape" && view.nameActive) {
+          keyCx.stop_propagation();
+          view.newSpaceInput?.blur();
+          view.nameActive = false;
+          keyCx.notify();
+        }
       }),
     )
     .size_full()
@@ -4477,7 +4559,11 @@ function renderEmptyTile(view, p, cx) {
           h_flex()
             .gap(6)
             .items_center()
-            .child(image(catSpritePath("mochi", "idle")).w(18).h(18).flex_none())
+            .child(
+              prefs.cats
+                ? companionAvatarEl("mochi", "idle", 18, { pack: prefs.pack })
+                : div().size(14).rounded(4).bg(withAlpha(t.accent, "33")).flex_none(),
+            )
             .child(
               div()
                 .text_size(11.5)
@@ -4560,10 +4646,10 @@ function renderEmptyTile(view, p, cx) {
       v_flex()
         .flex_1()
         .min_h(0)
-        .p(14)
-        .gap(10)
+        .px(12)
+        .py(10)
+        .gap(8)
         .items_center()
-        .justify_center()
         .overflow_y_scrollbar()
         .child(
           v_flex()
@@ -4571,6 +4657,33 @@ function renderEmptyTile(view, p, cx) {
             .gap(2)
             .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Choose what goes in this tile"))
             .child(div().text_size(11).text_color(t.muted).child("Drag seams to resize first if you like, or pick below.")),
+        )
+        .child(
+          div()
+            .pt(2)
+            .child(
+              renderNewSpaceBar({
+                idPrefix: `wall-emp-${emptyKey}`,
+                input: view?.newSpaceInput ?? null,
+                draft: newSpaceDraft,
+                placeholder: fallbackNewName,
+                active: Boolean(view?.nameActive),
+                pending: pendingSpawn,
+                t,
+                width: 176,
+                height: 28,
+                submitTip: `Create space "${newSpaceDraft.trim() || fallbackNewName}" in this tile`,
+                onClear: (clickCx) => {
+                  if (view?.newSpaceInput) {
+                    view.newSpaceInput.set_value("");
+                    view.newSpaceInput.focus();
+                    view.nameActive = true;
+                  }
+                  clickCx?.notify();
+                },
+                onSubmit: submitNewSpaceFromEmpty,
+              }),
+            ),
         )
         .when(offWall.length > 0, (el) =>
           el.child(
@@ -4591,41 +4704,6 @@ function renderEmptyTile(view, p, cx) {
               .child(div().text_size(10).font_semibold().text_color(t.dim).child("OR SHOW ANOTHER TAB SIDE-BY-SIDE"))
               .child(h_flex().flex_wrap().justify_center().gap(5).children(siblingTabs.map(tabBtn))),
           ),
-        )
-        .child(
-          div()
-            .pt(4)
-            .child(
-              renderNewSpaceBar({
-                idPrefix: `wall-emp-${emptyKey}`,
-                draft: newSpaceDraft,
-                placeholder: fallbackNewName,
-                active: Boolean(view?.nameActive),
-                pending: pendingSpawn,
-                t,
-                width: 176,
-                height: 28,
-                submitTip: `Create space "${newSpaceDraft.trim() || fallbackNewName}" in this tile`,
-                onFocus: () => {
-                  if (view?.handle) {
-                    view.handle.focus();
-                    view.nameActive = true;
-                    cx.notify();
-                  }
-                },
-                onClear: () => {
-                  if (view) {
-                    view.newSpaceName = "";
-                    if (view.handle) {
-                      view.handle.focus();
-                      view.nameActive = true;
-                    }
-                    cx.notify();
-                  }
-                },
-                onSubmit: submitNewSpaceFromEmpty,
-              }),
-            ),
         ),
     );
 }
@@ -4669,21 +4747,24 @@ function miniTreeThumb(node, t, accent = false) {
     .child(renderNode(node));
 }
 
-function renderPresetsPopup(view, p, cx) {
+function renderPresetsPopup(view, p) {
   const t = theme();
   const saved = shared(STATE_KEY);
   const synced = saved ? currentSyncedTree(saved, layout()) : null;
   const curTopology = synced ? describeTreeTopology(synced) : "2×2";
+  const presetPlaceholder = view?.presetPlaceholder || curTopology;
   const snapshots = getSnapshots();
-  const draft = String(view.draftName || "");
+  const draft = readInputDraft(view?.presetInput);
 
-  const commitSave = () => {
-    const snap = saveWallSnapshot(draft || curTopology);
+  const commitSave = (eventCx) => {
+    const liveName = readInputDraft(view?.presetInput).trim();
+    const snap = saveWallSnapshot(liveName || presetPlaceholder);
     if (snap) {
-      view.draftName = "";
-      cx.notify();
+      view?.presetInput?.set_value("");
+      eventCx?.notify();
     }
   };
+  if (view) view._commitPresetSave = commitSave;
 
   const snapRows = snapshots.map((snap) =>
     h_flex()
@@ -4742,7 +4823,7 @@ function renderPresetsPopup(view, p, cx) {
             clickCx.stop_propagation();
             attempt(() => {
               deleteWallSnapshot(snap.id);
-              cx.notify();
+              clickCx.notify();
             });
           })
           .child(wallIcon("close", 11)),
@@ -4832,32 +4913,18 @@ function renderPresetsPopup(view, p, cx) {
 
   return v_flex()
     .id("space-wall-presets")
-    .track_focus(view.handle)
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          closeOverlay(p.overlay);
+        }
+      }),
+    )
     .w_full()
     .bg(t.popover)
     .p(12)
     .gap(8)
-    .on_key_down((e) => {
-      if (e.key === "escape") {
-        closeOverlay(p.overlay);
-        return;
-      }
-      if (e.key === "enter") {
-        attempt(commitSave);
-        return;
-      }
-      if (e.key === "backspace") {
-        view.draftName = [...(view.draftName || "")].slice(0, -1).join("");
-        cx.notify();
-        return;
-      }
-      if (typeof e.key === "string" && e.key.length === 1 && !e.ctrl && !e.meta && !e.alt) {
-        if ([...(view.draftName || "")].length < 28) {
-          view.draftName = (view.draftName || "") + e.key;
-          cx.notify();
-        }
-      }
-    })
     .child(
       h_flex()
         .items_center()
@@ -4942,14 +5009,16 @@ function renderPresetsPopup(view, p, cx) {
                 .rounded(6)
                 .bg(t.raised)
                 .border(1)
-                .border_color(draft ? t.accent : t.border)
+                .border_color(view?.presetFocused ? t.accent : t.border)
                 .items_center()
                 .child(
-                  div()
-                    .truncate()
-                    .text_size(12)
-                    .text_color(draft ? t.foreground : t.dim)
-                    .child(draft ? `${draft}▏` : `${curTopology}`),
+                  view?.presetInput
+                    ? Input.new(view.presetInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground)
+                    : div()
+                        .truncate()
+                        .text_size(12)
+                        .text_color(draft ? t.foreground : t.dim)
+                        .child(draft || curTopology),
                 ),
             )
             .child(
@@ -4968,7 +5037,7 @@ function renderPresetsPopup(view, p, cx) {
                 .hover((s) => s.bg(withAlpha(t.accent, "34")))
                 .tooltip(`Save current ${curTopology} wall layout`)
                 .on_mouse_down("left", stop)
-                .on_click(() => attempt(commitSave))
+                .on_click((_e, clickCx) => attempt(() => commitSave(clickCx)))
                 .child("Save"),
             ),
         ),
@@ -5138,22 +5207,55 @@ function renderViewPopup(p) {
         ),
       ),
     )
-    // 3. Pixel Cats + Cat Lounge mode
+    // 3. Companion Art Packs + Lounge mode
     .child(
       v_flex()
         .gap(6)
         .pt(6)
         .border_t(1)
         .border_color(t.border)
+        .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("COMPANIONS"))
         .child(
-          toggleRow(
-            "wall-cats-toggle",
-            "Pixel Cats",
-            "Header companions & Cat Lounge dock",
-            prefs.cats,
-            () => refreshWallFromPrefs({ cats: !prefs.cats }),
-            image(catSpritePath("mochi", "done")).w(18).h(18).flex_none(),
-          ),
+          h_flex()
+            .flex_wrap()
+            .gap(4)
+            .children([
+              ...COMPANION_PACKS.map((pk) => {
+                const active = prefs.pack === pk.id;
+                return h_flex()
+                  .id(`wall-pack-${pk.id}`)
+                  .h(26)
+                  .px(7)
+                  .gap(5)
+                  .rounded(6)
+                  .items_center()
+                  .flex_none()
+                  .cursor_pointer()
+                  .text_size(11.5)
+                  .when(active, (b) => b.bg(t.selected).border(1).border_color(t.accent).text_color(t.foreground).font_semibold())
+                  .when(!active, (b) => b.bg(t.raised).border(1).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                  .tooltip(`Switch companions to ${pk.label} (${pk.dockTitle})`)
+                  .on_mouse_down("left", stop)
+                  .on_click(() => attempt(() => refreshWallFromPrefs({ pack: pk.id })))
+                  .child(companionAvatarEl("marmalade", "done", 16, { pack: pk.id }))
+                  .child(pk.label);
+              }),
+              h_flex()
+                .id("wall-pack-off")
+                .h(26)
+                .px(8)
+                .rounded(6)
+                .items_center()
+                .flex_none()
+                .cursor_pointer()
+                .text_size(11.5)
+                .when(!prefs.cats, (b) => b.bg(t.selected).border(1).border_color(t.accent).text_color(t.foreground).font_semibold())
+                .when(prefs.cats, (b) => b.bg(t.raised).border(1).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                .tooltip("Hide companion art and Lounge dock (classic letter badges)")
+                .on_mouse_down("left", stop)
+                .on_click(() => attempt(() => refreshWallFromPrefs({ pack: "off" })))
+                .child("Off"),
+            ]),
         )
         .when(prefs.cats, (el) =>
           el.child(
@@ -5161,7 +5263,7 @@ function renderViewPopup(p) {
               .px(4)
               .gap(8)
               .items_center()
-              .child(div().text_size(11).text_color(t.muted).child("Cat Lounge"))
+              .child(div().text_size(11).text_color(t.muted).child(packMeta(prefs.pack).dockTitle))
               .child(
                 h_flex()
                   .flex_1()
@@ -5261,9 +5363,26 @@ export default class SpaceWall extends View {
     }
     if (p.presets) {
       if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
-      this.draftName = "";
+      const saved = shared(STATE_KEY);
+      const synced = saved ? currentSyncedTree(saved, layout()) : null;
+      this.presetPlaceholder = synced ? describeTreeTopology(synced) : "2×2";
+      this.presetFocused = true;
+      this.presetInput = InputState.new({ placeholder: this.presetPlaceholder });
+      this.presetInput.on("change", (_e, eventCx) => eventCx.notify());
+      this.presetInput.on("focus", (_e, eventCx) => {
+        this.presetFocused = true;
+        eventCx.notify();
+      });
+      this.presetInput.on("blur", (_e, eventCx) => {
+        this.presetFocused = false;
+        eventCx.notify();
+      });
+      this.presetInput.on("submit", (_e, eventCx) => attempt(() => this._commitPresetSave?.(eventCx)));
+      this.presetInput.focus();
+      cx.timer.after(200, () => {
+        if (this.presetInput) this.presetInput.focus();
+      });
       this.handle = cx.focus_handle();
-      this.handle.focus();
       return;
     }
     if (p.viewMenu) {
@@ -5271,15 +5390,40 @@ export default class SpaceWall extends View {
       return;
     }
     if (p.picker) {
-      this.newSpaceName = "";
       this.nameActive = true;
+      this.newSpacePlaceholder = defaultNewSpacePlaceholder();
+      this.newSpaceInput = InputState.new({ placeholder: this.newSpacePlaceholder });
+      this.newSpaceInput.on("change", (_e, eventCx) => eventCx.notify());
+      this.newSpaceInput.on("focus", (_e, eventCx) => {
+        this.nameActive = true;
+        eventCx.notify();
+      });
+      this.newSpaceInput.on("blur", (_e, eventCx) => {
+        this.nameActive = false;
+        eventCx.notify();
+      });
+      this.newSpaceInput.on("submit", () => attempt(() => this._submitNewSpace?.()));
+      this.newSpaceInput.focus();
+      cx.timer.after(200, () => {
+        if (this.newSpaceInput) this.newSpaceInput.focus();
+      });
       this.handle = cx.focus_handle();
-      this.handle.focus();
       return;
     }
     if (p.emptyTile) {
-      this.newSpaceName = "";
       this.nameActive = false;
+      this.newSpacePlaceholder = defaultNewSpacePlaceholder();
+      this.newSpaceInput = InputState.new({ placeholder: this.newSpacePlaceholder });
+      this.newSpaceInput.on("change", (_e, eventCx) => eventCx.notify());
+      this.newSpaceInput.on("focus", (_e, eventCx) => {
+        this.nameActive = true;
+        eventCx.notify();
+      });
+      this.newSpaceInput.on("blur", (_e, eventCx) => {
+        this.nameActive = false;
+        eventCx.notify();
+      });
+      this.newSpaceInput.on("submit", () => attempt(() => this._submitNewSpace?.()));
       this.handle = cx.focus_handle();
       return;
     }
@@ -5356,17 +5500,17 @@ export default class SpaceWall extends View {
       }
       return renderTopBar();
     }
-    if (p.card) return renderCardHeader(this, p, cx);
-    if (p.seam) return renderSeamBar(this, p, cx);
-    if (p.outerEdge) return renderOuterEdge(this, p, cx);
-    if (p.emptyTile) return renderEmptyTile(this, p, cx);
+    if (p.card) return renderCardHeader(this, p);
+    if (p.seam) return renderSeamBar(this, p);
+    if (p.outerEdge) return renderOuterEdge(this, p);
+    if (p.emptyTile) return renderEmptyTile(this, p);
     if (p.seamMerge) return renderSeamMergeMenu(p);
-    if (p.presets) return renderPresetsPopup(this, p, cx);
+    if (p.presets) return renderPresetsPopup(this, p);
     if (p.viewMenu) return renderViewPopup(p);
     if (p.lounge) return renderCatLounge();
-    if (p.picker) return renderSpacePicker(this, p, cx);
+    if (p.picker) return renderSpacePicker(this, p);
     if (p.newTab) return renderNewTabMenu(this, p);
-    if (p.arrange) return renderArrangeDialog(this, p, cx);
+    if (p.arrange) return renderArrangeDialog(this, p);
     if (p.button) return renderLauncherButton();
     return div();
   }

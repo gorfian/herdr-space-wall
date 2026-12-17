@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -117,11 +117,18 @@
       "about": "Shift the focused tile one slot later in the wall"
     },
     {
-      "title": "Space Wall: Toggle Pixel-Cat Companions",
+      "title": "Space Wall: Cycle Companion Art Pack",
+      "command": "space-wall.pack",
+      "group": "Layout",
+      "words": "companions art pack cats critters bots studio minimal avatar sprites wall",
+      "about": "Cycle Space Wall companion art packs (Cats, Critters, Bots, Studio vector, Minimal geometric)"
+    },
+    {
+      "title": "Space Wall: Toggle Companion Sprites",
       "command": "space-wall.cats",
       "group": "Layout",
-      "words": "cats kawaii lounge pixel companions wall",
-      "about": "Show or hide pixel-art cat companions on tile headers and the bottom Cat Lounge dock"
+      "words": "cats critters bots companions lounge sprites icons wall",
+      "about": "Show or hide companion sprites on tile headers and the bottom Lounge dock"
     },
     {
       "title": "Space Wall: Current Space Agents",
