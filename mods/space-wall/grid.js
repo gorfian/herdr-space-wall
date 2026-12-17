@@ -365,11 +365,6 @@ export function leadTerminalForGroup(groupSpaces, paneList, agentList, activeSpa
   );
 }
 
-/** Single-space convenience wrapper. */
-export function leadTerminalForSpace(space, paneList, agentList) {
-  return leadTerminalForGroup(space ? [space] : [], paneList, agentList);
-}
-
 /** Highest urgency status across a group of spaces & their live terminals. */
 export function groupUrgentStatus(groupSpaces, items, activeItem = null) {
   let best = null;
@@ -428,6 +423,8 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
   }
   const groups = groupSpacesForWall(spaceList, { mergeByName });
   const groupByKey = new Map(groups.map((g) => [g.key, g]));
+  const spaceById = new Map((spaceList ?? []).map((s) => [s.id, s]));
+  const isolatedIds = new Set((slots ?? []).filter((s) => s?.isolated && s.spaceId).map((s) => s.spaceId));
   const result = [];
   const seenKeys = new Set();
   const seenTerms = new Set();
@@ -444,6 +441,29 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
         spaceId: null,
         spaceIds: [],
         terminal: null,
+      });
+      continue;
+    }
+    if (slot?.isolated && slot.spaceId) {
+      const sp = spaceById.get(slot.spaceId);
+      if (!sp) continue;
+      const isoKey = `space:${sp.id}`;
+      if (seenKeys.has(isoKey)) continue;
+      const items = terminalsForSpace(sp, paneList, agentList);
+      if (!items.length) continue;
+      const liveTerm = items.some((i) => i.terminal === slot.terminal)
+        ? slot.terminal
+        : leadTerminalForGroup([sp], paneList, agentList);
+      if (!liveTerm) continue;
+      seenKeys.add(isoKey);
+      seenTerms.add(liveTerm);
+      result.push({
+        key: isoKey,
+        name: sp.name,
+        spaceId: sp.id,
+        spaceIds: [sp.id],
+        terminal: liveTerm,
+        isolated: true,
       });
       continue;
     }
@@ -468,24 +488,27 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
     const slotKey = slot.key ?? slot.spaceId;
     const grp =
       groupByKey.get(slotKey) ??
-      groups.find((g) => g.spaceIds.some((id) => slotOwnsSpace(slot, id)));
+      groups.find((g) => g.spaceIds.some((id) => !isolatedIds.has(id) && slotOwnsSpace(slot, id)));
     if (!grp || seenKeys.has(grp.key)) continue;
 
-    const items = terminalsForGroup(grp.spaces, paneList, agentList);
+    const nonIsoSpaces = grp.spaces.filter((s) => !isolatedIds.has(s.id));
+    const effectiveSpaces = nonIsoSpaces.length ? nonIsoSpaces : grp.spaces;
+    const effectiveIds = effectiveSpaces.map((s) => s.id);
+    const items = terminalsForGroup(effectiveSpaces, paneList, agentList);
     if (!items.length) continue;
 
     const liveTerm = items.some((i) => i.terminal === slot.terminal)
       ? slot.terminal
-      : leadTerminalForGroup(grp.spaces, paneList, agentList);
+      : leadTerminalForGroup(effectiveSpaces, paneList, agentList);
     if (!liveTerm) continue;
 
     seenKeys.add(grp.key);
     seenTerms.add(liveTerm);
-    const nextSlot = { spaceId: grp.spaceIds[0], terminal: liveTerm };
-    if (mergeByName || grp.spaceIds.length > 1) {
+    const nextSlot = { spaceId: effectiveIds[0], terminal: liveTerm };
+    if (mergeByName || effectiveIds.length > 1) {
       nextSlot.key = grp.key;
       nextSlot.name = grp.name;
-      nextSlot.spaceIds = grp.spaceIds;
+      nextSlot.spaceIds = effectiveIds;
     }
     result.push(nextSlot);
   }
@@ -712,6 +735,11 @@ export function groupSpacesByMachine(spaceList) {
   return result;
 }
 
+/** Return true while a pending in-wall tab/space spawn request is still within its TTL. */
+export function isPendingSpawnLive(pending, now = Date.now(), ttlMs = 15000) {
+  return Boolean(pending && typeof pending === "object" && typeof pending.at === "number" && now - pending.at <= ttlMs);
+}
+
 /**
  * Resolve a pending in-wall tab or space creation intent once the newly spawned terminal appears.
  * Returns:
@@ -720,24 +748,30 @@ export function groupSpacesByMachine(spaceList) {
  *   - null if expired or not yet spawned
  */
 export function findSpawnedTerminal(pending, spaceList, paneList, agentList, now = Date.now(), ttlMs = 15000) {
-  if (!pending || typeof pending !== "object") return null;
-  if (typeof pending.at !== "number" || now - pending.at > ttlMs) return null;
+  if (!isPendingSpawnLive(pending, now, ttlMs)) return null;
 
   if (pending.kind === "space") {
     const beforeSpaces = new Set(Array.isArray(pending.beforeSpaces) ? pending.beforeSpaces : []);
+    const wantName = typeof pending.expectedName === "string" && pending.expectedName.trim() ? normalizeSpaceName(pending.expectedName) : null;
+    const hasWantMachine = typeof pending.expectedMachine === "string";
+    const candidates = [];
     for (const sp of spaceList ?? []) {
       if (!sp?.id || beforeSpaces.has(sp.id)) continue;
+      if (hasWantMachine && (sp.machine || "") !== pending.expectedMachine) continue;
       const items = terminalsForSpace(sp, paneList, agentList);
-      if (items.length) {
-        return {
-          kind: "space",
-          slotTarget: pending.slotTarget ?? "add",
-          space: sp,
-          terminal: items[0].terminal,
-        };
-      }
+      if (items.length) candidates.push({ space: sp, terminal: items[0].terminal });
     }
-    return null;
+    if (!candidates.length) return null;
+    const picked = wantName
+      ? candidates.find((c) => normalizeSpaceName(c.space.name) === wantName) ?? null
+      : candidates[0];
+    if (!picked) return null;
+    return {
+      kind: "space",
+      slotTarget: pending.slotTarget ?? "add",
+      space: picked.space,
+      terminal: picked.terminal,
+    };
   }
 
   const targetSpace = (spaceList ?? []).find((s) => s.id === pending.spaceId);
@@ -1659,6 +1693,463 @@ export function resolveSnapshotToLive(snapshot, currentSlots, spaceList, paneLis
   };
   rebind(tree);
   return { slots: resultSlots, splitTree: normalizeSplitTree(tree) };
+}
+
+/** Return high-contrast foreground (`#ffffff` or `#111111`) for text rendered over `bgHex`. */
+export function contrastTextOn(bgHex) {
+  return isDarkHex(bgHex) ? "#ffffff" : "#111111";
+}
+
+function safeDecode(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+const KNOWN_LAYOUT_NAMES = new Set(["auto", "focus", "2x2", "3x2", "2x2-right", "left-2x2", "top-3", "hero/3", "cols-3", "3cols"]);
+
+function looksLikeLayoutSpec(raw) {
+  const s = String(raw || "").trim().toLowerCase().replace(/\s+/g, "");
+  if (!s) return false;
+  if (KNOWN_LAYOUT_NAMES.has(s)) return true;
+  if (/^\d+[x×]\d+$/.test(s)) return true;
+  if (s.includes("|")) {
+    return s.split("|").every((part) => /^\d+([x×]\d+)?$/.test(part));
+  }
+  return false;
+}
+
+/**
+ * Parse a `nextCommand()` string, supporting both plain commands (`"toggle"`) and
+ * parameterized CLI/agent commands:
+ *   - `"set:2x2:ops,api,docs,web"` -> `{ name: "set", layoutSpec: "2x2", itemSpecs: ["ops","api","docs","web"] }`
+ *   - `"set:2x2|1x1:A,B,C,D,empty"` -> `{ name: "set", layoutSpec: "2x2|1x1", itemSpecs: [...] }`
+ *   - `"set:A,B,C,D"` -> `{ name: "set", layoutSpec: "auto", itemSpecs: ["A","B","C","D"] }`
+ *   - `"save:Morning"` -> `{ name: "save", arg: "Morning" }`
+ *   - `"preset:Morning"` -> `{ name: "preset", arg: "Morning" }`
+ *   - `"focus:Trail API"` -> `{ name: "focus", arg: "Trail API" }`
+ *   - `"theme:dark"` / `"theme:toggle"` -> `{ name: "theme", arg: "dark" }`
+ */
+export function parseWallCommand(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return { name: "", arg: "" };
+  const colon = text.indexOf(":");
+  if (colon < 0) return { name: text, arg: "" };
+  const name = text.slice(0, colon).trim().toLowerCase();
+  const rest = text.slice(colon + 1).trim();
+  if (name !== "set" && name !== "show" && name !== "open") {
+    return { name, arg: safeDecode(rest) };
+  }
+  const secondColon = rest.indexOf(":");
+  if (secondColon >= 0) {
+    const layoutSpec = safeDecode(rest.slice(0, secondColon).trim());
+    const itemsRaw = rest.slice(secondColon + 1).trim();
+    const itemSpecs = itemsRaw ? itemsRaw.split(",").map((s) => safeDecode(s.trim())) : [];
+    return { name: "set", layoutSpec: layoutSpec || "auto", itemSpecs };
+  }
+  if (rest.includes(",")) {
+    const itemSpecs = rest.split(",").map((s) => safeDecode(s.trim()));
+    return { name: "set", layoutSpec: "auto", itemSpecs };
+  }
+  const decoded = safeDecode(rest);
+  if (looksLikeLayoutSpec(decoded)) {
+    return { name: "set", layoutSpec: decoded, itemSpecs: [] };
+  }
+  return { name: "set", layoutSpec: "1x1", itemSpecs: decoded ? [decoded] : [] };
+}
+
+/**
+ * Build a normalized split tree + slot list from a layout expression such as
+ * `"2x2"`, `"3x2"`, `"1x3"`, `"focus"`, `"auto"`, `"2x2|1x1"`, `"2x2|2x1"`,
+ * `"1x1|2x2"`, `"hero/3"`, `"cols-3"`, or a saved snapshot name.
+ */
+export function buildTreeFromLayoutSpec(layoutSpec, slots = [], { size = null, snapshots = [] } = {}) {
+  const raw = String(layoutSpec ?? "auto").trim();
+  const norm = raw.toLowerCase().replace(/\s+/g, "");
+  const cleanSlots = (slots ?? []).map((s) => ({ ...s }));
+
+  // Check saved snapshots first by exact case-insensitive name
+  const snapMatch = (snapshots ?? []).find((sn) => sn?.name && sn.name.trim().toLowerCase() === raw.toLowerCase());
+  if (snapMatch) {
+    return { ok: true, snapshotMatch: snapMatch };
+  }
+
+  // Known aliases to built-in templates
+  const templateAlias = {
+    "2x2-right": "2x2-right",
+    "left-2x2": "left-2x2",
+    "top-3": "top-3",
+    "hero/3": "top-3",
+    "cols-3": "cols-3",
+    "3cols": "cols-3",
+  }[norm];
+  if (templateAlias) {
+    const built = buildTemplateWall(templateAlias, cleanSlots);
+    return built ? { ok: true, ...built, customTree: true } : { ok: false, reason: "invalid" };
+  }
+
+  if (norm === "auto" || norm === "focus") {
+    const list = cleanSlots.length ? cleanSlots : [makeEmptySlot([])];
+    const capped = list.slice(0, MAX_WALL_TILES);
+    const tree = buildSplitTreeFromSlots(capped, { density: norm, size });
+    return { ok: true, slots: capped, splitTree: tree, customTree: false, density: norm };
+  }
+
+  const ensureSlots = (needed) => {
+    const out = cleanSlots.slice(0, needed);
+    while (out.length < needed) out.push(makeEmptySlot(out));
+    return out;
+  };
+
+  let leafSeq = 1;
+  let runSeq = 2;
+  const buildGridBlock = (cols, rows, slotSlice, weight) => {
+    let cursor = 0;
+    const rowNodes = [];
+    for (let r = 0; r < rows; r++) {
+      const cells = [];
+      for (let c = 0; c < cols; c++) {
+        const slot = slotSlice[cursor++];
+        cells.push(makeSplitLeaf(slotKeyOf(slot), Math.round(SPLIT_UNIT / cols), `l${leafSeq++}`));
+      }
+      rowNodes.push(cells.length === 1 ? { ...cells[0], weight: Math.round(SPLIT_UNIT / rows) } : makeSplitRun("row", cells, Math.round(SPLIT_UNIT / rows), `r${runSeq++}`));
+    }
+    return rowNodes.length === 1 ? { ...rowNodes[0], weight } : makeSplitRun("column", rowNodes, weight, `r${runSeq++}`);
+  };
+
+  // Single CxR grid (e.g., 2x2, 3x2, 2x1, 1x3)
+  const gridMatch = /^(\d+)[x×](\d+)$/.exec(norm);
+  if (gridMatch) {
+    const cols = Number(gridMatch[1]);
+    const rows = Number(gridMatch[2]);
+    const total = cols * rows;
+    if (cols < 1 || rows < 1 || total > MAX_WALL_TILES) {
+      return { ok: false, reason: "limit" };
+    }
+    const finalSlots = ensureSlots(total);
+    const tree = normalizeSplitTree(collapseSplitTree(buildGridBlock(cols, rows, finalSlots, SPLIT_UNIT)));
+    if (splitTreeDepth(tree) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
+    return { ok: true, slots: finalSlots, splitTree: tree, customTree: !(cols === 2 && rows === 2) && !(cols === 3 && rows === 2) };
+  }
+
+  // Horizontal column composition with `|` (e.g., 2x2|1x1, 2x2|2x1, 1x2|2x2, 1x1|1x2|1x1)
+  if (norm.includes("|")) {
+    const parts = norm.split("|").filter(Boolean);
+    const specs = [];
+    let total = 0;
+    for (const part of parts) {
+      const m = /^(\d+)(?:[x×](\d+))?$/.exec(part);
+      if (!m) return { ok: false, reason: "syntax" };
+      const cols = m[2] ? Number(m[1]) : 1;
+      const rows = m[2] ? Number(m[2]) : Number(m[1]);
+      if (cols < 1 || rows < 1) return { ok: false, reason: "syntax" };
+      specs.push({ cols, rows, count: cols * rows });
+      total += cols * rows;
+    }
+    if (!specs.length || total > MAX_WALL_TILES) return { ok: false, reason: "limit" };
+    const finalSlots = ensureSlots(total);
+    const totalColWeight = specs.reduce((acc, sp) => acc + sp.cols, 0) || 1;
+    let cursor = 0;
+    const colNodes = specs.map((sp) => {
+      const slice = finalSlots.slice(cursor, (cursor += sp.count));
+      const w = Math.max(1, Math.round((sp.cols / totalColWeight) * SPLIT_UNIT));
+      return buildGridBlock(sp.cols, sp.rows, slice, w);
+    });
+    const root = colNodes.length === 1 ? colNodes[0] : makeSplitRun("row", colNodes, SPLIT_UNIT, "r1");
+    const tree = normalizeSplitTree(collapseSplitTree(root));
+    if (splitTreeDepth(tree) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
+    return { ok: true, slots: finalSlots, splitTree: tree, customTree: true };
+  }
+
+  return { ok: false, reason: "syntax" };
+}
+
+/**
+ * Resolve human/agent space specifiers into concrete live wall slots:
+ *   - `"empty"` / `"_"` / `"-"` -> inline empty placeholder tile
+ *   - `"Trail API"` -> space by exact ID, exact name, prefix, or substring (case-insensitive)
+ *   - `"api@box2"` -> space filtered to machine `box2` (`@local` for this machine)
+ *   - `"Compass/Nova"` or `"Compass#t1"` -> space targeting a specific tab/callsign or terminal address
+ *   - Repeating the same space with different tabs automatically emits a `perTerminal: true` sibling tile!
+ *   - Bare agent callsign (`"Nova"`) or terminal address (`"t1"`) also resolves cleanly.
+ */
+export function resolveSpaceSpecList(
+  itemSpecs,
+  spaceList,
+  paneList,
+  agentList,
+  labels = new Map(),
+  { mergeByName = true } = {},
+) {
+  const groups = groupSpacesForWall(spaceList ?? [], { mergeByName });
+  const result = [];
+  const unmatched = [];
+  const usedSpaceKeys = new Set();
+
+  const allTerminalEntries = [];
+  for (const sp of spaceList ?? []) {
+    for (const rawItem of terminalsForSpace(sp, paneList ?? [], agentList ?? [])) {
+      const labeled = labelTab(rawItem, labels);
+      allTerminalEntries.push({ space: sp, item: labeled });
+    }
+  }
+
+  const pickTabInSpaces = (candSpaces, tabQuery, hashTerm) => {
+    const items = terminalsForGroup(candSpaces, paneList ?? [], agentList ?? []).map((it) => labelTab(it, labels));
+    if (!items.length) return null;
+    if (hashTerm) {
+      const exactTerm = items.find((i) => i.terminal.toLowerCase() === hashTerm.toLowerCase());
+      if (exactTerm) return exactTerm;
+    }
+    if (tabQuery) {
+      const tq = tabQuery.toLowerCase();
+      const labelNameOf = (i) => (labels.get(i.terminal)?.name || "").toLowerCase();
+      return (
+        items.find((i) => labelNameOf(i) === tq) ??
+        items.find((i) => (i.tabName || "").toLowerCase() === tq) ??
+        items.find((i) => labelNameOf(i).includes(tq) || (i.tabName || "").toLowerCase().includes(tq)) ??
+        items[0]
+      );
+    }
+    const leadAddr = leadTerminalForGroup(candSpaces, paneList ?? [], agentList ?? []);
+    return items.find((i) => i.terminal === leadAddr) ?? items[0];
+  };
+
+  for (const rawSpec of itemSpecs ?? []) {
+    const spec = String(rawSpec ?? "").trim();
+    if (!spec || spec.toLowerCase() === "empty" || spec === "_" || spec === "-") {
+      result.push(makeEmptySlot(result));
+      continue;
+    }
+
+    // Parse optional #terminal, /tab, and @machine qualifiers
+    let base = spec;
+    let hashTerm = "";
+    let tabQuery = "";
+    let machineFilter = null;
+
+    const hashIdx = base.indexOf("#");
+    if (hashIdx >= 0) {
+      hashTerm = base.slice(hashIdx + 1).trim();
+      base = base.slice(0, hashIdx).trim();
+    }
+    const slashIdx = base.indexOf("/");
+    if (slashIdx >= 0) {
+      tabQuery = base.slice(slashIdx + 1).trim();
+      base = base.slice(0, slashIdx).trim();
+    }
+    const atIdx = base.lastIndexOf("@");
+    if (atIdx > 0) {
+      machineFilter = base.slice(atIdx + 1).trim().toLowerCase();
+      base = base.slice(0, atIdx).trim();
+    }
+
+    const q = base.toLowerCase();
+    const matchesMachine = (sp) => {
+      if (machineFilter === null) return true;
+      const m = (sp.machine || "").toLowerCase();
+      if (machineFilter === "local" || machineFilter === "this") return m === "";
+      return m === machineFilter;
+    };
+
+    // Match against merged groups (unless machineFilter narrows to a specific machine)
+    let matchedGroup = null;
+    let matchedSpaces = null;
+    if (machineFilter !== null) {
+      const filtered = (spaceList ?? []).filter(matchesMachine);
+      const spHit =
+        filtered.find((s) => s.id.toLowerCase() === q) ??
+        filtered.find((s) => (s.name || "").toLowerCase() === q) ??
+        filtered.find((s) => (s.name || "").toLowerCase().startsWith(q)) ??
+        filtered.find((s) => (s.name || "").toLowerCase().includes(q));
+      if (spHit) {
+        matchedSpaces = [spHit];
+        matchedGroup = { key: spHit.id, name: spHit.name, spaceIds: [spHit.id] };
+      }
+    } else {
+      const grpHit =
+        groups.find((g) => g.spaceIds.some((id) => id.toLowerCase() === q)) ??
+        groups.find((g) => g.name.toLowerCase() === q) ??
+        groups.find((g) => g.name.toLowerCase().startsWith(q)) ??
+        groups.find((g) => g.name.toLowerCase().includes(q));
+      if (grpHit) {
+        matchedGroup = grpHit;
+        matchedSpaces = grpHit.spaces;
+      }
+    }
+
+    if (matchedGroup && matchedSpaces?.length) {
+      const chosenItem = pickTabInSpaces(matchedSpaces, tabQuery, hashTerm);
+      if (chosenItem) {
+        const key = matchedGroup.key;
+        if (usedSpaceKeys.has(key)) {
+          // Same space requested twice -> side-by-side perTerminal tile!
+          result.push({
+            key: `term:${chosenItem.terminal}`,
+            name: matchedGroup.name,
+            spaceId: chosenItem.spaceId ?? matchedGroup.spaceIds[0],
+            spaceIds: matchedGroup.spaceIds,
+            terminal: chosenItem.terminal,
+            perTerminal: true,
+          });
+        } else {
+          usedSpaceKeys.add(key);
+          const slot = {
+            spaceId: chosenItem.spaceId ?? matchedGroup.spaceIds[0],
+            terminal: chosenItem.terminal,
+          };
+          if (mergeByName || matchedGroup.spaceIds.length > 1 || machineFilter === null) {
+            slot.key = key;
+            slot.name = matchedGroup.name;
+            slot.spaceIds = matchedGroup.spaceIds;
+          }
+          result.push(slot);
+        }
+        continue;
+      }
+    }
+
+    // Fallback: bare agent callsign or bare terminal address (e.g. "Nova" or "t1")
+    const termHit =
+      allTerminalEntries.find((e) => e.item.terminal.toLowerCase() === spec.toLowerCase()) ??
+      allTerminalEntries.find((e) => (labels.get(e.item.terminal)?.name || "").toLowerCase() === q) ??
+      allTerminalEntries.find((e) => (e.item.tabName || "").toLowerCase() === q);
+    if (termHit) {
+      const sp = termHit.space;
+      const grp = groups.find((g) => g.spaceIds.includes(sp.id));
+      const key = grp?.key ?? sp.id;
+      if (usedSpaceKeys.has(key)) {
+        result.push({
+          key: `term:${termHit.item.terminal}`,
+          name: grp?.name ?? sp.name,
+          spaceId: sp.id,
+          spaceIds: grp?.spaceIds ?? [sp.id],
+          terminal: termHit.item.terminal,
+          perTerminal: true,
+        });
+      } else {
+        usedSpaceKeys.add(key);
+        result.push({
+          key,
+          name: grp?.name ?? sp.name,
+          spaceId: sp.id,
+          spaceIds: grp?.spaceIds ?? [sp.id],
+          terminal: termHit.item.terminal,
+        });
+      }
+      continue;
+    }
+
+    unmatched.push(spec);
+    result.push(makeEmptySlot(result));
+  }
+
+  return { slots: result, unmatched };
+}
+
+/**
+ * Pick a Herdr theme name from `allThemes` (`themes()`) given a selector:
+ *   - `"toggle"`: flips light <-> dark (prefers `"paper"` / `"graphite"`)
+ *   - `"light"` / `"dark"`: prefers `"paper"` / `"graphite"`, else first matching theme
+ *   - exact or substring name match (supports built-in and custom `themes/*.json`)
+ */
+export function pickThemeName(allThemes, currentBgHex, selector = "toggle") {
+  const list = Array.isArray(allThemes) ? allThemes : [];
+  const q = String(selector ?? "toggle").trim().toLowerCase();
+  const curDark = isDarkHex(currentBgHex);
+
+  const pickByLight = (wantLight) => {
+    const preferred = wantLight ? "paper" : "graphite";
+    const exact = list.find((th) => String(th?.name || "").toLowerCase() === preferred);
+    if (exact) return exact.name;
+    const any = list.find((th) => Boolean(th?.light) === wantLight);
+    return any?.name ?? preferred;
+  };
+
+  if (!q || q === "toggle") return pickByLight(curDark);
+  if (q === "light") return pickByLight(true);
+  if (q === "dark") return pickByLight(false);
+
+  const exact = list.find((th) => String(th?.name || "").toLowerCase() === q);
+  if (exact) return exact.name;
+  const sub = list.find((th) => String(th?.name || "").toLowerCase().includes(q));
+  return sub?.name ?? null;
+}
+
+/**
+ * Construct the wall slot for a newly spawned space (`space.new`).
+ * When Merge-by-name is on and `space.new` inherits the focused terminal's folder
+ * (producing the same auto-name as a space already on the wall), keep the newly
+ * spawned space in its own `isolated: true` tile (`space:<id>`) instead of colliding
+ * with and collapsing into the existing same-name tile!
+ */
+export function makeSpawnedSpaceSlot(space, terminal, existingSlots, spaceList, { mergeByName = true } = {}) {
+  if (!space?.id || !terminal) return null;
+  const groups = groupSpacesForWall(spaceList ?? [space], { mergeByName });
+  const grp = groups.find((g) => g.spaceIds.includes(space.id));
+  const candidateKey = grp ? grp.key : space.id;
+  const collidesOnWall = (existingSlots ?? []).some((s) => !s?.empty && slotKeyOf(s) === candidateKey);
+  if (collidesOnWall) {
+    return {
+      key: `space:${space.id}`,
+      name: space.name,
+      spaceId: space.id,
+      spaceIds: [space.id],
+      terminal,
+      isolated: true,
+    };
+  }
+  return grp
+    ? { key: grp.key, name: grp.name, spaceId: grp.spaceIds[0], spaceIds: grp.spaceIds, terminal }
+    : { spaceId: space.id, spaceIds: [space.id], terminal };
+}
+
+/**
+ * Pick a readable, case-insensitively unique default name for a new space across all machines.
+ * Uses the focused folder's basename when sensible (e.g. `"ops"` -> `"ops 2"` if taken),
+ * falling back to `"space"` / `"space 2"` when no basename is available.
+ */
+export function suggestUniqueSpaceName(spaceList, cwdOrHint = "") {
+  const taken = new Set((spaceList ?? []).map((s) => normalizeSpaceName(s?.name)).filter(Boolean));
+  const cleaned = String(cwdOrHint ?? "")
+    .trim()
+    .replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]+/).filter(Boolean);
+  let base = parts.length ? parts[parts.length - 1] : "";
+  if (!base || /^[a-z]:$/i.test(base)) base = "space";
+  base = base.slice(0, 26).trim() || "space";
+  if (!taken.has(normalizeSpaceName(base))) return base;
+  let n = 2;
+  while (taken.has(normalizeSpaceName(`${base} ${n}`))) n++;
+  return `${base} ${n}`;
+}
+
+/**
+ * Pick the next agent needing attention: cycles blocked agents first, then done agents.
+ * Returns null if no agent is currently blocked or done.
+ */
+export function nextAttentionTarget(agentList, currentTerminal) {
+  const list = Array.isArray(agentList) ? agentList : [];
+  const blocked = list.filter((a) => a?.status === "blocked");
+  if (blocked.length) return cycleAttention(blocked, currentTerminal);
+  const done = list.filter((a) => a?.status === "done");
+  if (done.length) return cycleAttention(done, currentTerminal);
+  return null;
+}
+
+/**
+ * Compute how many tab pills fit comfortably inside a tile header of `tileWidthPx`
+ * after reserving space for the space title, new-tab `+` button, and right-side actions.
+ */
+export function pillBudgetForWidth(tileWidthPx, { merged = false, remoteChip = false } = {}) {
+  const width = Number(tileWidthPx);
+  if (!Number.isFinite(width) || width <= 0) return merged ? 4 : 4;
+  const reserved = (merged ? 300 : 270) + (remoteChip ? 52 : 0);
+  const avail = Math.max(0, width - reserved);
+  const perPill = merged ? 116 : 128;
+  return Math.max(1, Math.min(8, Math.floor(avail / perPill) || 1));
 }
 
 /**

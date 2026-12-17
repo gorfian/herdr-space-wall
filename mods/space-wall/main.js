@@ -30,6 +30,7 @@ import {
   spaces,
   terminals,
   theme,
+  themes,
   window,
 } from "herdr";
 import {
@@ -43,11 +44,12 @@ import {
   buildSpaceSlots,
   buildSplitTreeFromSlots,
   buildTemplateWall,
+  buildTreeFromLayoutSpec,
   catStateFor,
   clampFontSize,
   cloneSplitTree,
-  columnsFor,
   computeTreeRects,
+  contrastTextOn,
   createWallSnapshot,
   cycleAttention,
   densityMaxTiles,
@@ -69,17 +71,23 @@ import {
   insertLeafAtSeam,
   insertLeafInTree,
   isDarkHex,
+  isPendingSpawnLive,
   labelTab,
   leadTerminalForGroup,
   listTreeLeaves,
   machineColorHex,
   machineLabel,
   makeEmptySlot,
+  makeSpawnedSpaceSlot,
   mergeSeamBranch,
   moveLeafInTree,
   moveSlot,
+  nextAttentionTarget,
   normalizeDensity,
+  parseWallCommand,
   pickOuterPlusHostSeams,
+  pickThemeName,
+  pillBudgetForWidth,
   promoteToHero,
   reconcileSlots,
   reconcileSplitTree,
@@ -88,9 +96,10 @@ import {
   replaceLeafSlotKey,
   resizeTreePair,
   resolveSnapshotToLive,
-  rowSizes,
+  resolveSpaceSpecList,
   slotKeyOf,
   slotOwnsSpace,
+  suggestUniqueSpaceName,
   swapRunSiblings,
   switchCardTerminal,
   syncTreeWeights,
@@ -114,6 +123,8 @@ const PREFS_KEY = "space-wall.prefs";
 const PENDING_TAB_KEY = "space-wall.pending-tab";
 const HISTORY_KEY = "space-wall.history";
 const SNAPSHOTS_KEY = "space-wall.snapshots";
+const LAST_WALL_KEY = "space-wall.last-wall";
+const ACTIVE_POPUP_KEY = "space-wall.active-popup";
 const TILE_DRAG_KEY = "space-wall.tile-drag";
 const KNOWN_AGENTS_KEY = "new-menu.agents";
 const MAX_HISTORY = 30;
@@ -134,6 +145,172 @@ const STRONG = {
 const STRONG_KEYS = Object.keys(STRONG);
 
 const stop = (_e, cx) => cx.stop_propagation();
+
+function closeActiveWallPopup() {
+  const prev = shared(ACTIVE_POPUP_KEY);
+  if (prev) {
+    setShared(ACTIVE_POPUP_KEY, null);
+    try {
+      closeOverlay(prev);
+    } catch {}
+  }
+}
+
+function dismissPopup(overlayId) {
+  if (overlayId && shared(ACTIVE_POPUP_KEY) === overlayId) setShared(ACTIVE_POPUP_KEY, null);
+  if (overlayId) closeOverlay(overlayId);
+}
+
+// Publish visual wall order so Herdr's agent.next / agent.prev / agent.select follow Space Wall.
+function syncAgentOrder(slots, ag) {
+  if (!slots?.length || !ag?.length || checking()) return;
+  const onWall = slots.map((s) => s.terminal).filter((addr) => ag.some((a) => a.address === addr));
+  const rest = ag.map((a) => a.address).filter((addr) => !onWall.includes(addr));
+  setAgentOrder([...onWall, ...rest]);
+}
+
+function startNewSpaceRequest(pendingMeta, rawDraft, fallbackName, sp, { onSubmitted = null } = {}) {
+  if (isPendingSpawnLive(shared(PENDING_TAB_KEY), Date.now())) {
+    notify({ title: "Space Wall", body: "Still creating the previous tab or space — please wait a moment.", level: "info" });
+    return false;
+  }
+  const finalName = String(rawDraft ?? "").trim() || fallbackName;
+  const beforeSpaces = (sp ?? []).map((s) => s.id);
+  setShared(PENDING_TAB_KEY, {
+    kind: "space",
+    ...pendingMeta,
+    expectedName: finalName,
+    expectedMachine: "",
+    beforeSpaces,
+    at: Date.now(),
+  });
+  if (onSubmitted) onSubmitted();
+  run("space.new", { name: finalName, focus: false });
+  return true;
+}
+
+function handleNewSpaceKey(e, view, cx, { onSubmit, onEscape } = {}) {
+  const draft = typeof view?.newSpaceName === "string" ? view.newSpaceName : "";
+  if (e.key === "escape") {
+    if (onEscape) onEscape();
+    return true;
+  }
+  if (e.key === "enter") {
+    if (onSubmit) attempt(onSubmit);
+    return true;
+  }
+  if (e.key === "backspace") {
+    if (view) {
+      view.newSpaceName = e.ctrl || e.meta ? "" : [...draft].slice(0, -1).join("");
+      cx.notify();
+    }
+    return true;
+  }
+  if (e.ctrl && String(e.key).toLowerCase() === "u") {
+    if (view) {
+      view.newSpaceName = "";
+      cx.notify();
+    }
+    return true;
+  }
+  if (typeof e.key === "string" && e.key.length === 1 && !e.ctrl && !e.meta && !e.alt) {
+    if (view && [...draft].length < 32) {
+      view.newSpaceName = draft + e.key;
+      cx.notify();
+    }
+    return true;
+  }
+  return false;
+}
+
+function renderNewSpaceBar({
+  idPrefix,
+  draft,
+  placeholder,
+  active,
+  pending = false,
+  t,
+  onFocus,
+  onClear,
+  onSubmit,
+  width = null,
+  height = 28,
+  submitTip = "",
+}) {
+  const effectiveName = draft.trim() || placeholder;
+  const inputBox = h_flex()
+    .id(`${idPrefix}-newname`)
+    .when(Boolean(width), (el) => el.w(width))
+    .when(!width, (el) => el.flex_1().min_w(0))
+    .h(height)
+    .px(8)
+    .gap(4)
+    .rounded(6)
+    .bg(t.raised)
+    .border(1)
+    .border_color(active ? t.accent : t.border)
+    .items_center()
+    .cursor_text()
+    .tooltip(`Type a name or press Enter for "${placeholder}"`)
+    .on_mouse_down("left", (_e, downCx) => {
+      downCx.stop_propagation();
+      if (onFocus) onFocus();
+    })
+    .child(
+      div()
+        .flex_1()
+        .min_w(0)
+        .truncate()
+        .text_size(12)
+        .text_color(draft ? t.foreground : t.dim)
+        .child(draft ? `${draft}${active ? "▏" : ""}` : `${placeholder}${active ? "▏" : ""}`),
+    )
+    .when(Boolean(draft), (el) =>
+      el.child(
+        h_flex()
+          .id(`${idPrefix}-newname-clear`)
+          .size(16)
+          .rounded(4)
+          .items_center()
+          .justify_center()
+          .flex_none()
+          .cursor_pointer()
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Clear name")
+          .on_mouse_down("left", stop)
+          .on_click((_e, clickCx) => {
+            clickCx.stop_propagation();
+            if (onClear) onClear();
+          })
+          .child(wallIcon("close", 10)),
+      ),
+    );
+
+  const submitBtn = h_flex()
+    .id(`${idPrefix}-newspace`)
+    .h(height)
+    .px(10)
+    .gap(4)
+    .rounded(6)
+    .bg(withAlpha(t.accent, pending ? "12" : "1e"))
+    .border(1)
+    .border_color(withAlpha(t.accent, pending ? "33" : "66"))
+    .items_center()
+    .flex_none()
+    .cursor_pointer()
+    .text_size(12)
+    .font_semibold()
+    .text_color(pending ? t.muted : t.accent)
+    .hover((s) => s.bg(withAlpha(t.accent, "30")))
+    .tooltip(pending ? "Creating space…" : submitTip || `Create space "${effectiveName}"`)
+    .on_mouse_down("left", stop)
+    .on_click(() => attempt(onSubmit))
+    .child(svg("mods/workspace-chrome/plus.svg").size(11))
+    .child(pending ? "Creating…" : "New space");
+
+  return h_flex().gap(6).items_center().child(inputBox).child(submitBtn);
+}
 
 function hashIdx(str) {
   let h = 0;
@@ -221,11 +398,13 @@ function resolveSlotSpaces(slot, allSpaces) {
 function getPrefs() {
   const raw = shared(PREFS_KEY) ?? {};
   const density = normalizeDensity(raw.density ?? raw.maxTiles);
+  const loungeMode = raw.loungeMode === "attention" || raw.loungeMode === "off" ? raw.loungeMode : "all";
   return {
     fontSize: clampFontSize(raw.fontSize ?? DEFAULT_FONT_SIZE),
     filter: raw.filter === "all" ? "all" : "agents",
     density,
     cats: raw.cats !== false,
+    loungeMode,
     merge: raw.merge !== false,
   };
 }
@@ -235,6 +414,7 @@ function setPrefs(patch) {
   next.fontSize = clampFontSize(next.fontSize);
   next.density = normalizeDensity(next.density);
   next.cats = next.cats !== false;
+  next.loungeMode = next.loungeMode === "attention" || next.loungeMode === "off" ? next.loungeMode : "all";
   next.merge = next.merge !== false;
   setShared(PREFS_KEY, next);
   return next;
@@ -311,7 +491,7 @@ function buildCardNode(
     shadow: "sm",
     min: maximized ? 200 : isFocus && idx === 0 ? 220 : 140,
     border: { width: blocked ? 2 : 1, color: blocked ? "blocked" : "border" },
-    focus: { border: { width: 2, color: "accent" } },
+    focus: { border: { width: 1, color: "accent" } },
     children: [
       {
         id: `${WALL_ID}-head-${idx}`,
@@ -491,11 +671,11 @@ function buildWallTree(baseRoot, slots, prefs, size, { splitTree = null, customT
     });
   }
 
-  if (prefs.cats) {
+  if (prefs.cats && prefs.loungeMode !== "off") {
     rootChildren.push({
       id: LOUNGE_ID,
       type: "block",
-      size: { px: 38 },
+      size: { px: 34 },
       content: { mod: WALL_ID, props: { lounge: true } },
     });
   }
@@ -556,7 +736,7 @@ function applyWallSlots(
   } else if (splitTree !== undefined) {
     nextSplitTree = reconcileSplitTree(splitTree, finalSlots, { density: activePrefs.density, size: shared(SIZE_KEY) });
   } else {
-    const synced = preserveWeights && !validMaxKey ? currentSyncedTree(saved, tree) : saved.splitTree;
+    const synced = preserveWeights && !saved.maximizedKey ? currentSyncedTree(saved, tree) : saved.splitTree;
     nextSplitTree = reconcileSplitTree(synced, finalSlots, { density: activePrefs.density, size: shared(SIZE_KEY) });
   }
 
@@ -639,7 +819,17 @@ function exitWall(targetPane = null) {
   if (saved.hasBackground) restored.background = saved.background;
   else delete restored.background;
 
+  if (saved.mode === "spaces" && saved.slots?.length) {
+    const syncedTree = saved.maximizedKey ? saved.splitTree : currentSyncedTree(saved, tree);
+    setShared(LAST_WALL_KEY, {
+      slots: saved.slots.map((s) => ({ ...s })),
+      splitTree: cloneSplitTree(syncedTree),
+      customTree: Boolean(saved.customTree),
+      savedAt: Date.now(),
+    });
+  }
   run("layout.set", { layout: restored });
+  closeActiveWallPopup();
   setShared(STATE_KEY, null);
   setShared(PENDING_TAB_KEY, null);
   setShared(TILE_DRAG_KEY, null);
@@ -667,24 +857,8 @@ function selectInitialSlots(mode, f, prefs) {
   return slots;
 }
 
-function toggle(mode = "spaces") {
-  const tree = layout();
-  if (!tree || typeof tree !== "object") throw new Error("No layout is shown.");
-
-  if (findNode(tree, WALL_ID)) {
-    exitWall();
-    return;
-  }
-
-  const prefs = getPrefs();
+function enterWallWith(tree, slots, splitTree, { customTree = false, mode = "spaces", prefs = getPrefs(), focusTerminal = null } = {}) {
   const f = focused();
-  const slots = selectInitialSlots(mode, f, prefs);
-  if (!slots.length) {
-    notify({ title: "Space Wall", body: mode === "space" ? "No agents in this space." : "No live terminals to tile.", level: "info" });
-    return;
-  }
-
-  const initialTree = buildSplitTreeFromSlots(slots, { density: prefs.density, size: shared(SIZE_KEY) });
   clearHistory();
   setShared(STATE_KEY, {
     type: tree.type,
@@ -699,15 +873,60 @@ function toggle(mode = "spaces") {
     pane: f?.pane ?? null,
     mode,
     slots,
-    splitTree: initialTree,
-    customTree: false,
+    splitTree,
+    customTree,
     maximizedKey: null,
   });
-
-  const nextTree = buildWallTree(tree, slots, prefs, shared(SIZE_KEY), { splitTree: initialTree, customTree: false });
+  const nextTree = buildWallTree(tree, slots, prefs, shared(SIZE_KEY), { splitTree, customTree });
   run("layout.set", { layout: nextTree });
-  const focusAddr = f?.terminal && slots.some((s) => s.terminal === f.terminal) ? f.terminal : slots[0].terminal;
-  run("pane.focus", { terminal: focusAddr });
+  const focusAddr =
+    (focusTerminal && slots.some((s) => s.terminal === focusTerminal) ? focusTerminal : null) ??
+    (f?.terminal && slots.some((s) => s.terminal === f.terminal) ? f.terminal : null) ??
+    slots.find((s) => s.terminal)?.terminal;
+  if (focusAddr) run("pane.focus", { terminal: focusAddr });
+}
+
+function toggle(mode = "spaces") {
+  const tree = layout();
+  if (!tree || typeof tree !== "object") throw new Error("No layout is shown.");
+
+  if (findNode(tree, WALL_ID)) {
+    exitWall();
+    return;
+  }
+
+  const prefs = getPrefs();
+  const f = focused();
+  if (mode === "spaces") {
+    const remembered = shared(LAST_WALL_KEY);
+    if (remembered?.slots?.length && remembered?.splitTree) {
+      const reconciled = reconcileSlots(remembered.slots, spaces(), panes(), agents(), {
+        mergeByName: prefs.merge,
+        perTerminal: false,
+      });
+      if (reconciled.some((s) => !s.empty)) {
+        const restoredTree = reconcileSplitTree(remembered.splitTree, reconciled, {
+          density: prefs.density,
+          size: shared(SIZE_KEY),
+        });
+        enterWallWith(tree, reconciled, restoredTree, {
+          customTree: Boolean(remembered.customTree),
+          mode,
+          prefs,
+        });
+        return;
+      }
+    }
+  }
+
+  const slots = selectInitialSlots(mode, f, prefs);
+  if (!slots.length) {
+    notify({ title: "Space Wall", body: mode === "space" ? "No agents in this space." : "No live terminals to tile.", level: "info" });
+    return;
+  }
+
+  const initialTree = buildSplitTreeFromSlots(slots, { density: prefs.density, size: shared(SIZE_KEY) });
+  enterWallWith(tree, slots, initialTree, { customTree: false, mode, prefs });
 }
 
 function refreshWallFromPrefs(patch) {
@@ -754,6 +973,7 @@ function equalizeWall() {
 function resetWallSlots() {
   const saved = shared(STATE_KEY);
   if (!saved) return;
+  setShared(LAST_WALL_KEY, null);
   const prefs = getPrefs();
   const slots = selectInitialSlots(saved.mode || "spaces", focused(), prefs);
   if (slots.length) {
@@ -1206,19 +1426,36 @@ function applyWallTemplate(templateId) {
   return true;
 }
 
-function openPresetsPopup() {
+function openPresetsPopup(atPos = null) {
   const saved = shared(STATE_KEY);
   if (!saved?.slots?.length || !findNode(layout(), WALL_ID)) {
-    notify({ title: "Space Wall", body: "Open Space Wall first to save or recall presets.", level: "info" });
+    notify({ title: "Space Wall", body: "Open Space Wall first to choose layouts or presets.", level: "info" });
     return;
   }
+  closeActiveWallPopup();
   const synced = currentSyncedTree(saved, layout());
   if (synced) setShared(STATE_KEY, { ...saved, splitTree: synced });
+  const winW = shared(SIZE_KEY)?.width || 1280;
+  const anchor = atPos ?? { x: Math.max(24, winW - 520), y: 38 };
   openOverlay({
     mod: WALL_ID,
     kind: "popup",
-    width: 332,
+    width: 340,
+    at: anchor,
     props: { presets: true },
+  });
+}
+
+function openViewPopup(atPos = null) {
+  closeActiveWallPopup();
+  const winW = shared(SIZE_KEY)?.width || 1280;
+  const anchor = atPos ?? { x: Math.max(24, winW - 440), y: 38 };
+  openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: 312,
+    at: anchor,
+    props: { viewMenu: true },
   });
 }
 
@@ -1249,7 +1486,7 @@ function wallGridBounds(tree, prefs) {
   const rightPad = rightHost ? 0 : OUTER_RAIL_PX;
   const bottomPad = bottomHost ? 0 : OUTER_RAIL_PX;
   const totalW = Math.max(400, (winSize.width || 1280) - rightPad - 8);
-  const totalH = Math.max(300, (winSize.height || 800) - 36 - bottomPad - (prefs.cats ? 38 : 0) - 8);
+  const totalH = Math.max(300, (winSize.height || 800) - 36 - bottomPad - (prefs.cats && prefs.loungeMode !== "off" ? 34 : 0) - 8);
   return { x: 4, y: 40, w: totalW, h: totalH };
 }
 
@@ -1268,24 +1505,6 @@ function openArrangeDialog({ selectedLeafId = "", movingLeafId = "" } = {}) {
     width: 780,
     height: 520,
     props: { arrange: true, selectedLeafId, movingLeafId },
-  });
-}
-
-function openSplitMenu(slotIdx) {
-  const saved = shared(STATE_KEY);
-  const slots = saved?.slots ?? [];
-  const idx = Number.isInteger(slotIdx) && slotIdx >= 0 && slotIdx < slots.length ? slotIdx : focusedSlotIndex();
-  if (idx < 0 || !slots[idx]) {
-    notify({ title: "Space Wall", body: "Open Space Wall first to split a tile.", level: "info" });
-    return;
-  }
-  const synced = currentSyncedTree(saved, layout());
-  const leaf = findLeafBySlotKey(synced, slotKeyOf(slots[idx]));
-  openOverlay({
-    mod: WALL_ID,
-    kind: "popup",
-    width: 248,
-    props: { splitMenu: true, slot: idx, leafId: leaf?.id ?? "" },
   });
 }
 
@@ -1327,9 +1546,30 @@ function toggleMaximizeForSlot(slotIdx) {
   const nextMax = toggleMaximizeKey(saved.maximizedKey ?? null, slotKeyOf(targetSlot));
   applyWallSlots(saved.slots, {
     focusTerminal: targetSlot.terminal,
-    preserveWeights: !nextMax,
+    preserveWeights: true,
     maximizedKey: nextMax,
   });
+}
+
+function restoreFromMaximize() {
+  const saved = shared(STATE_KEY);
+  if (!saved?.slots?.length || !saved.maximizedKey) return;
+  applyWallSlots(saved.slots, {
+    focusTerminal: focused()?.terminal,
+    preserveWeights: true,
+    maximizedKey: null,
+  });
+}
+
+function jumpToNextAttention() {
+  const target = nextAttentionTarget(agents(), focused()?.terminal ?? null);
+  if (!target) {
+    notify({ title: "Space Wall", body: "No agents currently need attention.", level: "info" });
+    return false;
+  }
+  if (!findNode(layout(), WALL_ID)) toggle("spaces");
+  jumpToAgent(target);
+  return true;
 }
 
 function swapTreeSlotKeys(tree, keyA, keyB) {
@@ -1473,11 +1713,8 @@ function applySpawned(found) {
   if (!saved?.slots?.length || !findNode(layout(), WALL_ID)) return;
   if (found.kind === "space") {
     const prefs = getPrefs();
-    const groups = groupSpacesForWall(spaces(), { mergeByName: prefs.merge });
-    const grp = groups.find((g) => g.spaceIds.includes(found.space.id));
-    const targetSlot = grp
-      ? { key: grp.key, name: grp.name, spaceId: grp.spaceIds[0], spaceIds: grp.spaceIds, terminal: found.terminal }
-      : { spaceId: found.space.id, spaceIds: [found.space.id], terminal: found.terminal };
+    const targetSlot = makeSpawnedSpaceSlot(found.space, found.terminal, saved.slots, spaces(), { mergeByName: prefs.merge });
+    if (!targetSlot) return;
     if (pending?.emptyKey) {
       // Olaf's guard: if the empty tile was canceled while space.new was spawning, ignore cleanly!
       if (saved.slots.some((s) => slotKeyOf(s) === pending.emptyKey)) {
@@ -1500,11 +1737,170 @@ function applySpawned(found) {
   }
 }
 
+function switchWallTheme(selector = "toggle") {
+  const available = themes();
+  const target = pickThemeName(available, theme()?.background, selector);
+  if (!target) {
+    notify({ title: "Space Wall", body: `Unknown theme "${selector}".`, level: "warning" });
+    return false;
+  }
+  run("app.theme", { name: target });
+  return true;
+}
+
+function setWallFromSpec(layoutSpec, itemSpecs = []) {
+  const tree = layout();
+  if (!tree || typeof tree !== "object") throw new Error("No layout is shown.");
+  const inWall = Boolean(findNode(tree, WALL_ID));
+  const saved = shared(STATE_KEY);
+  const prefs = getPrefs();
+  const sp = spaces();
+  const ps = panes();
+  const ag = agents();
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+
+  let baseSlots;
+  let unmatched = [];
+  if (itemSpecs.length > 0) {
+    const res = resolveSpaceSpecList(itemSpecs, sp, ps, ag, labels, { mergeByName: prefs.merge });
+    baseSlots = res.slots;
+    unmatched = res.unmatched;
+  } else if (inWall && saved?.slots?.length) {
+    baseSlots = saved.slots.filter((s) => !s.empty);
+  } else {
+    baseSlots = buildSpaceSlots(sp, ps, ag, {
+      filter: prefs.filter,
+      maxTiles: null,
+      activeSpaceId: focused()?.space ?? null,
+      mergeByName: prefs.merge,
+    });
+  }
+
+  const built = buildTreeFromLayoutSpec(layoutSpec, baseSlots, {
+    size: shared(SIZE_KEY),
+    snapshots: getSnapshots(),
+  });
+  if (!built.ok) {
+    const msg =
+      built.reason === "limit"
+        ? "Space Wall supports up to 12 tiles."
+        : built.reason === "depth"
+          ? "Layout exceeds max split depth (3 levels)."
+          : `Unrecognized layout spec "${layoutSpec}". Try 2x2, 3x2, focus, 2x2|1x1, or a saved preset name.`;
+    notify({ title: "Space Wall", body: msg, level: "warning" });
+    return false;
+  }
+
+  let finalSlots;
+  let finalTree;
+  let customTree = true;
+  if (built.snapshotMatch) {
+    const resolved = resolveSnapshotToLive(built.snapshotMatch, baseSlots, sp, ps, ag, { mergeByName: prefs.merge });
+    if (!resolved?.slots?.length) return false;
+    finalSlots = resolved.slots;
+    finalTree = resolved.splitTree;
+  } else {
+    finalSlots = built.slots;
+    finalTree = built.splitTree;
+    customTree = Boolean(built.customTree);
+  }
+
+  if (unmatched.length) {
+    notify({
+      title: "Space Wall",
+      body: `Placed empty tile(s) for unmatched space(s): ${unmatched.join(", ")}`,
+      level: "warning",
+    });
+  }
+
+  const focusTerm = finalSlots.find((s) => !s.empty && s.terminal)?.terminal ?? null;
+  if (inWall && saved?.slots?.length) {
+    applyWallSlots(finalSlots, {
+      focusTerminal: focusTerm,
+      preserveWeights: false,
+      maximizedKey: null,
+      splitTree: finalTree,
+      customTree,
+      undoLabel: `set wall ${layoutSpec}`,
+    });
+  } else {
+    enterWallWith(tree, finalSlots, finalTree, { customTree, prefs, focusTerminal: focusTerm });
+  }
+  return true;
+}
+
+function focusWallTarget(query) {
+  if (!query) return false;
+  const prefs = getPrefs();
+  const sp = spaces();
+  const ps = panes();
+  const ag = agents();
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+  const { slots } = resolveSpaceSpecList([query], sp, ps, ag, labels, { mergeByName: prefs.merge });
+  const target = slots[0];
+  if (!target || target.empty || !target.terminal) {
+    notify({ title: "Space Wall", body: `Could not find space or agent "${query}".`, level: "warning" });
+    return false;
+  }
+  const tree = layout();
+  if (!findNode(tree, WALL_ID)) {
+    run("pane.focus", { terminal: target.terminal });
+    return true;
+  }
+  jumpToAgent({ address: target.terminal, space: target.spaceId });
+  return true;
+}
+
+function dispatchWallCommand(rawCmd) {
+  if (!rawCmd) return;
+  if (COMMANDS[rawCmd]) {
+    COMMANDS[rawCmd]();
+    return;
+  }
+  const parsed = parseWallCommand(rawCmd);
+  if (parsed.name === "set") {
+    setWallFromSpec(parsed.layoutSpec, parsed.itemSpecs);
+    return;
+  }
+  if (parsed.name === "save") {
+    saveWallSnapshot(parsed.arg);
+    return;
+  }
+  if (parsed.name === "preset") {
+    if (!parsed.arg) {
+      openPresetsPopup();
+      return;
+    }
+    const q = parsed.arg.toLowerCase();
+    const snap = getSnapshots().find((s) => s?.name?.toLowerCase() === q);
+    if (snap) {
+      setWallFromSpec(snap.name, []);
+      return;
+    }
+    const tpl = WALL_TEMPLATES.find((x) => x.id.toLowerCase() === q || x.name.toLowerCase().replace(/\s+/g, "") === q.replace(/\s+/g, ""));
+    if (tpl) {
+      setWallFromSpec(tpl.id, []);
+      return;
+    }
+    setWallFromSpec(parsed.arg, []);
+    return;
+  }
+  if (parsed.name === "focus") {
+    focusWallTarget(parsed.arg);
+    return;
+  }
+  if (parsed.name === "theme") {
+    switchWallTheme(parsed.arg || "toggle");
+  }
+}
+
 const COMMANDS = {
   toggle: () => toggle("spaces"),
   new_tab: () => openNewTabMenu(-1),
   arrange: () => openArrangeDialog(),
   presets: () => openPresetsPopup(),
+  view: () => openViewPopup(),
+  theme_toggle: () => switchWallTheme("toggle"),
   split_right: () => openSplitPickerFor("", "right"),
   split_down: () => openSplitPickerFor("", "bottom"),
   undo: () => undoWall(),
@@ -1523,6 +1919,7 @@ const COMMANDS = {
   },
   cats: () => refreshWallFromPrefs({ cats: !getPrefs().cats }),
   maximize: () => toggleMaximizeForSlot(-1),
+  next_attention: () => jumpToNextAttention(),
   equalize: () => equalizeWall(),
   promote: () => promoteWallSlot(-1),
   move_left: () => moveWallSlot(-1, -1),
@@ -1603,14 +2000,8 @@ function renderTopBar() {
   const ag = agents();
   const curTerm = focused()?.terminal ?? null;
   const slots = saved?.slots ?? [];
-  const showMergeToggle = hasMergeableSpaces(sp);
 
-  // Publish visual wall order so Herdr's agent.next / agent.prev / agent.select follow Space Wall
-  if (slots.length && ag.length && !checking()) {
-    const onWall = slots.map((s) => s.terminal).filter((addr) => ag.some((a) => a.address === addr));
-    const rest = ag.map((a) => a.address).filter((addr) => !onWall.includes(addr));
-    setAgentOrder([...onWall, ...rest]);
-  }
+  syncAgentOrder(slots, ag);
 
   const groups = groupSpacesForWall(sp, { mergeByName: prefs.merge });
   const offWallCount = groups.filter(
@@ -1624,17 +2015,32 @@ function renderTopBar() {
   const nextBlocked = cycleAttention(blocked, curTerm);
   const nextDone = cycleAttention(done, curTerm);
   const isMaximized = Boolean(saved?.maximizedKey);
+  const isCustom = Boolean(saved?.customTree);
+  const hist = getHistory();
+  const canUndo = hist.undo.length > 0;
+  const canRedo = hist.redo.length > 0;
+  const lastUndo = canUndo ? hist.undo[hist.undo.length - 1].label : "";
+  const lastRedo = canRedo ? hist.redo[hist.redo.length - 1].label : "";
+  const layoutLabel = isCustom
+    ? "Custom"
+    : prefs.density === "2x2"
+      ? "2×2"
+      : prefs.density === "3x2"
+        ? "3×2"
+        : prefs.density === "focus"
+          ? "Focus"
+          : "Auto";
 
-  const pillBtn = (id, label, active, onClick, tip = "") =>
+  const segBtn = (id, label, active, onClick, tip = "") =>
     h_flex()
       .id(id)
       .h(22)
-      .px(7)
+      .px(8)
       .rounded(6)
       .items_center()
       .flex_none()
       .cursor_pointer()
-      .text_size(11.5)
+      .text_size(12)
       .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_semibold())
       .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .when(Boolean(tip), (el) => el.tooltip(tip))
@@ -1643,7 +2049,25 @@ function renderTopBar() {
       .child(label);
 
   const segGroup = (children) =>
-    h_flex().p(2).gap(2).rounded(7).bg(t.raised).border(1).border_color(t.border).items_center().flex_none().children(children);
+    h_flex().p(2).gap(2).rounded(6).bg(t.raised).border(1).border_color(t.border).items_center().flex_none().children(children);
+
+  const ghostBtn = (id, children, onClick, { tip = "", active = false, px = 8 } = {}) =>
+    h_flex()
+      .id(id)
+      .h(24)
+      .px(px)
+      .gap(4)
+      .rounded(6)
+      .items_center()
+      .flex_none()
+      .cursor_pointer()
+      .text_size(12)
+      .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!active, (el) => el.bg("#00000000").text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .on_mouse_down("left", stop)
+      .on_click((e) => attempt(() => onClick(e)))
+      .children(Array.isArray(children) ? children : [children]);
 
   const winIcon = (name) => svg(`mods/tabs/win-${name}.svg`).size(windows ? 15 : 13);
   const winBtn = (id, icon, tip, action) =>
@@ -1666,12 +2090,12 @@ function renderTopBar() {
     ? image(catSpritePath("marmalade", blocked.length ? "blocked" : workingCount ? "working" : "done")).w(22).h(22).flex_none()
     : div()
         .size(18)
-        .rounded(5)
+        .rounded(6)
         .bg(t.accent)
         .flex()
         .items_center()
         .justify_center()
-        .text_size(10)
+        .text_size(11)
         .font_bold()
         .text_color("#ffffff")
         .child("⊞");
@@ -1681,37 +2105,28 @@ function renderTopBar() {
     .size_full()
     .on_size_change((sz) => attempt(() => report("w", sz)))
     .pl(mac ? 82 : 12)
-    .pr(10)
-    .gap(7)
+    .pr(12)
+    .gap(8)
     .items_center()
     .bg(t.chrome)
     .border_b(1)
     .border_color(t.border)
-    // Left: Brand + tile count + attention chips (shrinks cleanly on narrow windows)
+    // Left: Brand + tile count + attention chips
     .child(
       h_flex()
         .flex_1()
         .min_w(0)
-        .gap(7)
+        .gap(8)
         .items_center()
         .overflow_hidden()
         .child(
           h_flex()
-            .gap(6)
+            .gap(8)
             .items_center()
             .flex_none()
             .child(brandBadge)
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Space Wall"))
-            .child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(99)
-                .bg(t.raised)
-                .text_size(11)
-                .text_color(t.muted)
-                .child(`${slots.length} ${slots.length === 1 ? "tile" : "tiles"}`),
-            ),
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Space Wall"))
+            .child(div().text_size(11).text_color(t.dim).child(`${slots.length} ${slots.length === 1 ? "tile" : "tiles"}`)),
         )
         // In-wall maximize banner pill
         .when(isMaximized, (el) =>
@@ -1721,37 +2136,34 @@ function renderTopBar() {
               .h(22)
               .px(8)
               .gap(4)
-              .rounded(99)
-              .bg(withAlpha(t.accent, "24"))
-              .border(1)
-              .border_color(withAlpha(t.accent, "66"))
+              .rounded(6)
+              .bg(withAlpha(t.accent, "20"))
               .items_center()
               .flex_none()
               .cursor_pointer()
-              .hover((s) => s.bg(withAlpha(t.accent, "38")))
-              .tooltip("Restore full multi-tile wall")
+              .hover((s) => s.bg(withAlpha(t.accent, "32")))
+              .tooltip("Restore multi-tile grid with your split sizes intact")
               .on_mouse_down("left", stop)
-              .on_click(() => attempt(() => equalizeWall()))
-              .child(div().text_size(11).font_semibold().text_color(t.accent).child("▣ Restore grid")),
+              .on_click(() => attempt(() => restoreFromMaximize()))
+              .child(wallIcon("restore", 12).text_color(t.accent))
+              .child(div().text_size(11).font_semibold().text_color(t.accent).child("Restore grid")),
           ),
         )
-        // Cycling attention chips
+        // Cycling attention chips (blocked gets sole urgent color; done stays calm)
         .when(blocked.length > 0, (el) =>
           el.child(
             h_flex()
               .id("wall-jump-blocked")
               .h(22)
               .px(8)
-              .gap(5)
-              .rounded(99)
-              .bg(withAlpha(t.blocked, "24"))
-              .border(1)
-              .border_color(withAlpha(t.blocked, "66"))
+              .gap(4)
+              .rounded(6)
+              .bg(withAlpha(t.blocked, "20"))
               .items_center()
               .flex_none()
               .cursor_pointer()
-              .hover((s) => s.bg(withAlpha(t.blocked, "38")))
-              .tooltip(`Cycle blocked → ${nextBlocked?.space_name ?? "agent"}`)
+              .hover((s) => s.bg(withAlpha(t.blocked, "34")))
+              .tooltip(`Cycle blocked → ${nextBlocked?.space_name ?? "agent"} (Space Wall: Next Attention)`)
               .on_mouse_down("left", stop)
               .on_click(() => attempt(() => jumpToAgent(nextBlocked)))
               .child(div().size(6).rounded(3).bg(t.blocked))
@@ -1775,163 +2187,95 @@ function renderTopBar() {
             h_flex()
               .id("wall-jump-done")
               .h(22)
-              .px(7)
+              .px(8)
               .gap(4)
-              .rounded(99)
+              .rounded(6)
               .items_center()
               .flex_none()
               .cursor_pointer()
-              .bg(withAlpha(t.done, "1a"))
-              .hover((s) => s.bg(withAlpha(t.done, "30")))
-              .tooltip(`Cycle done → ${nextDone?.space_name ?? "agent"}`)
+              .bg("#00000000")
+              .hover((s) => s.bg(t.hover))
+              .tooltip(`Cycle done → ${nextDone?.space_name ?? "agent"} (Space Wall: Next Attention)`)
               .on_mouse_down("left", stop)
               .on_click(() => attempt(() => jumpToAgent(nextDone)))
               .child(div().size(6).rounded(3).bg(t.done))
-              .child(div().text_size(11).font_medium().text_color(t.done).child(`${done.length} done`)),
+              .child(div().text_size(11).font_medium().text_color(t.muted).child(`${done.length} done`)),
           ),
         ),
     )
-    // Right controls: Filter, Density (+Focus +Equalize +Arrange +Undo/Redo), Font, Merge, Cats, + Space, Exit
+    // Right controls: unified 3-style vocabulary (segmented · ghost · 1 quiet accent)
     .child(
       segGroup([
-        pillBtn("wall-f-agents", "Agents", prefs.filter === "agents", () => refreshWallFromPrefs({ filter: "agents" }), "Show spaces with live agents"),
-        pillBtn("wall-f-all", "All", prefs.filter === "all", () => refreshWallFromPrefs({ filter: "all" }), "Show all spaces including bare shells"),
+        segBtn("wall-f-agents", "Agent spaces", prefs.filter === "agents", () => refreshWallFromPrefs({ filter: "agents" }), "Show spaces with live agents"),
+        segBtn("wall-f-all", "All", prefs.filter === "all", () => refreshWallFromPrefs({ filter: "all" }), "Show all spaces including bare shells"),
       ]),
-    )
-    .child(
-      (() => {
-        const isCustom = Boolean(saved?.customTree);
-        const hist = getHistory();
-        const canUndo = hist.undo.length > 0;
-        const canRedo = hist.redo.length > 0;
-        const lastUndo = canUndo ? hist.undo[hist.undo.length - 1].label : "";
-        const lastRedo = canRedo ? hist.redo[hist.redo.length - 1].label : "";
-        const snapCount = getSnapshots().length;
-        return segGroup([
-          pillBtn("wall-d-auto", "Auto", !isCustom && prefs.density === "auto", () => refreshWallFromPrefs({ density: "auto" }), "Show all matching spaces"),
-          pillBtn("wall-d-4", "2×2", !isCustom && prefs.density === "2x2", () => refreshWallFromPrefs({ density: "2x2" }), "4 roomy tiles"),
-          pillBtn("wall-d-6", "3×2", !isCustom && prefs.density === "3x2", () => refreshWallFromPrefs({ density: "3x2" }), "6 tiles max"),
-          pillBtn("wall-d-focus", "Focus", !isCustom && prefs.density === "focus", () => refreshWallFromPrefs({ density: "focus" }), "Hero left tile + stacked side tiles"),
-          pillBtn("wall-presets", snapCount > 0 ? `Presets (${snapCount})` : "Presets", false, () => openPresetsPopup(), "Save & recall custom wall snapshots or asymmetric templates"),
-          pillBtn("wall-arrange", "Arrange", isCustom, () => openArrangeDialog(), "Arrange, split, move, resize, or merge tiles"),
-          pillBtn("wall-equalize", "=", false, () => equalizeWall(), "Equalize split sizes"),
-          ...(canUndo ? [pillBtn("wall-undo", "↩", false, () => undoWall(), `Undo ${lastUndo}`)] : []),
-          ...(canRedo ? [pillBtn("wall-redo", "↪", false, () => redoWall(), `Redo ${lastRedo}`)] : []),
-        ]);
-      })(),
-    )
-    .child(
-      segGroup([
-        pillBtn(
-          "wall-font-down",
-          "A−",
-          false,
-          () => refreshWallFromPrefs({ fontSize: Math.max(MIN_FONT_SIZE, prefs.fontSize - 1) }),
-          "Smaller terminal font",
-        ),
-        div().px(3).text_size(11).text_color(t.muted).child(`${prefs.fontSize}`),
-        pillBtn(
-          "wall-font-up",
-          "A+",
-          false,
-          () => refreshWallFromPrefs({ fontSize: Math.min(MAX_FONT_SIZE, prefs.fontSize + 1) }),
-          "Larger terminal font",
-        ),
-      ]),
-    )
-    .when(showMergeToggle, (el) =>
-      el.child(
-        h_flex()
-          .id("wall-merge-toggle")
-          .h(24)
-          .px(7)
-          .gap(4)
-          .rounded(7)
-          .border(1)
-          .items_center()
-          .flex_none()
-          .cursor_pointer()
-          .text_size(11.5)
-          .when(prefs.merge, (el2) => el2.bg(t.selected).border_color(withAlpha(t.accent, "66")).text_color(t.foreground).font_medium())
-          .when(!prefs.merge, (el2) => el2.bg(t.raised).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .tooltip(prefs.merge ? "Merged same-name spaces across machines (click to split)" : "Separate tiles per machine (click to merge same-name spaces)")
-          .on_mouse_down("left", stop)
-          .on_click(() => attempt(() => refreshWallFromPrefs({ merge: !prefs.merge })))
-          .child("⇄ Merge"),
-      ),
     )
     .child(
       h_flex()
-        .id("wall-cats-toggle")
-        .h(24)
-        .px(7)
         .gap(4)
-        .rounded(7)
-        .border(1)
         .items_center()
         .flex_none()
-        .cursor_pointer()
-        .text_size(11.5)
-        .when(prefs.cats, (el) => el.bg(t.selected).border_color(withAlpha(t.accent, "66")).text_color(t.foreground).font_medium())
-        .when(!prefs.cats, (el) => el.bg(t.raised).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-        .tooltip(prefs.cats ? "Hide pixel-cat companions & Cat Lounge" : "Show pixel-cat companions & Cat Lounge")
-        .on_mouse_down("left", stop)
-        .on_click(() => attempt(() => refreshWallFromPrefs({ cats: !prefs.cats })))
-        .child(image(catSpritePath("mochi", "done")).w(16).h(16).flex_none())
-        .child("Cats"),
+        .child(
+          ghostBtn(
+            "wall-layout-menu",
+            [div().text_color(t.foreground).font_medium().child(layoutLabel), div().text_size(11).text_color(t.dim).child("▾")],
+            (e) => openPresetsPopup(e?.position ?? null),
+            { tip: "Switch grid mode, apply templates or saved presets, equalize, arrange, or reset wall", active: isCustom },
+          ),
+        )
+        .child(
+          ghostBtn(
+            "wall-view-menu",
+            [div().child("View"), div().text_size(11).text_color(t.dim).child("▾")],
+            (e) => openViewPopup(e?.position ?? null),
+            { tip: "Font size, cross-machine Merge, Pixel Cats, Cat Lounge, and Theme" },
+          ),
+        )
+        .when(canUndo, (el) =>
+          el.child(ghostBtn("wall-undo", "↩", () => undoWall(), { tip: `Undo ${lastUndo}`, px: 6 })),
+        )
+        .when(canRedo, (el) =>
+          el.child(ghostBtn("wall-redo", "↪", () => redoWall(), { tip: `Redo ${lastRedo}`, px: 6 })),
+        ),
     )
-    .when(offWallCount > 0, (el) =>
-      el.child(
-        h_flex()
-          .id("wall-add-space")
-          .h(24)
-          .px(7)
-          .gap(4)
-          .rounded(7)
-          .bg(t.raised)
-          .border(1)
-          .border_color(t.border)
-          .items_center()
-          .flex_none()
-          .cursor_pointer()
-          .text_size(11.5)
-          .text_color(t.foreground)
-          .hover((s) => s.bg(t.hover))
-          .tooltip(`Add one of ${offWallCount} off-wall spaces`)
-          .on_mouse_down("left", stop)
-          .on_click(() =>
-            openOverlay({
-              mod: WALL_ID,
-              kind: "dialog",
-              width: 440,
-              height: 500,
-              props: { picker: true, slot: "add" },
-            }),
-          )
-          .child(svg("mods/workspace-chrome/plus.svg").size(11))
-          .child(`Space (${offWallCount})`),
-      ),
-    )
+    // Single quiet accent control: + N off-wall (or + Space when all spaces are already on-wall)
     .child(
       h_flex()
-        .id("wall-exit")
+        .id("wall-add-space")
         .h(24)
-        .px(10)
-        .rounded(7)
-        .bg(withAlpha(t.accent, "22"))
-        .border(1)
-        .border_color(withAlpha(t.accent, "66"))
+        .px(8)
+        .gap(4)
+        .rounded(6)
+        .bg(withAlpha(t.accent, "1c"))
         .items_center()
         .flex_none()
         .cursor_pointer()
-        .text_size(11.5)
+        .text_size(12)
         .font_semibold()
         .text_color(t.accent)
-        .hover((s) => s.bg(withAlpha(t.accent, "36")))
-        .tooltip("Exit Space Wall (Ctrl+Shift+A)")
+        .hover((s) => s.bg(withAlpha(t.accent, "30")))
+        .tooltip(offWallCount > 0 ? `Add one of ${offWallCount} off-wall spaces or create a new space` : "Open Space Picker or create a new space")
         .on_mouse_down("left", stop)
-        .on_click(() => attempt(() => exitWall()))
-        .child("Exit"),
+        .on_click(() =>
+          openOverlay({
+            mod: WALL_ID,
+            kind: "dialog",
+            width: 440,
+            height: 500,
+            props: { picker: true, slot: "add" },
+          }),
+        )
+        .child(svg("mods/workspace-chrome/plus.svg").size(11))
+        .child(offWallCount > 0 ? `${offWallCount} off-wall` : "Space"),
+    )
+    // Exit: calm ghost button with icon (keeps + Space as the sole accent)
+    .child(
+      ghostBtn(
+        "wall-exit",
+        [wallIcon("expand", 12), div().child("Exit")],
+        () => exitWall(),
+        { tip: "Exit Space Wall (Ctrl+Shift+A · remembers your arrangement)" },
+      ),
     )
     .when(Boolean(w?.buttons), (el) =>
       el.child(
@@ -1959,12 +2303,7 @@ function renderCardHeader(view, p, cx) {
   const slots = saved?.slots ?? [];
   const showMergeToggle = hasMergeableSpaces(sp);
 
-  // Publish visual wall order so Herdr's agent.next / agent.prev / agent.select follow Space Wall
-  if (slots.length && ag.length && !checking()) {
-    const onWall = slots.map((s) => s.terminal).filter((addr) => ag.some((a) => a.address === addr));
-    const rest = ag.map((a) => a.address).filter((addr) => !onWall.includes(addr));
-    setAgentOrder([...onWall, ...rest]);
-  }
+  syncAgentOrder(slots, ag);
   const slotIdx = Number(p.slot);
   const totalSlots = slots.length;
 
@@ -2040,27 +2379,35 @@ function renderCardHeader(view, p, cx) {
     const rawLabel = (nameCounts.get(item.tabName) ?? 0) > 1 ? `${item.tabName} #${item.tabIndex}` : item.tabName;
     const chars = [...rawLabel];
     const label = chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("")}…` : rawLabel;
-    const elapsed = item.isAgent && (selected || item.status === "blocked" || item.status === "working") ? formatElapsed(item.since, now) : "";
-    const tipBase = `${machineLabel(item.machine)} · ${item.title ? `${item.tabName} — ${item.title}` : item.tabName}`;
+    const fullElapsed = item.isAgent ? formatElapsed(item.since, now) : "";
+    const elapsed = selected ? fullElapsed : "";
+    const statusText = item.status === "blocked" ? "needs you" : item.status || "";
+    const tipMeta = [statusText, fullElapsed].filter(Boolean).join(" · ");
+    const tipBase = `${machineLabel(item.machine)} · ${item.title ? `${item.tabName} — ${item.title}` : item.tabName}${tipMeta ? ` (${tipMeta})` : ""}`;
+    const tipHint = item.tabId
+      ? item.isAgent
+        ? "double-click rename · right-click menu to close"
+        : "double-click rename · right-click menu"
+      : "";
     return h_flex()
       .id(pillKey)
-      .h(20)
-      .px(5)
+      .h(22)
+      .px(6)
       .gap(4)
-      .rounded(5)
+      .rounded(6)
       .items_center()
       .flex_none()
       .cursor_pointer()
-      .text_size(11)
+      .text_size(12)
       .when(selected, (el) => el.bg(t.selected).text_color(t.foreground).font_medium().border(1).border_color(t.border))
-      .when(!selected, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .tooltip(item.tabId ? `${tipBase} (double-click rename · right-click menu)` : tipBase)
-      .on_mouse_down("left", (e, cx) => {
-        cx.stop_propagation();
+      .when(!selected, (el) => el.bg("#00000000").text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tipHint ? `${tipBase} (${tipHint})` : tipBase)
+      .on_mouse_down("left", (e, downCx) => {
+        downCx.stop_propagation();
         if (e.click_count === 2 && item.tabId) run("tab.rename", { id: item.tabId });
       })
-      .on_mouse_down("right", (_e, cx) => {
-        cx.stop_propagation();
+      .on_mouse_down("right", (_e, rightCx) => {
+        rightCx.stop_propagation();
         if (item.tabId) {
           openOverlay({
             mod: "menu",
@@ -2071,11 +2418,17 @@ function renderCardHeader(view, p, cx) {
         }
       })
       .on_click(() => attempt(() => pickTab(item.terminal)))
-      .child(statusBadge(t, item.status, true))
-      .when(Boolean(iconEl), (el) => el.child(iconEl))
+      .child(
+        h_flex()
+          .gap(3)
+          .items_center()
+          .flex_none()
+          .child(statusBadge(t, item.status, true))
+          .when(Boolean(iconEl), (el) => el.child(iconEl)),
+      )
       .child(label)
-      .when(Boolean(elapsed), (el) => el.child(div().text_size(9.5).text_color(t.dim).child(elapsed)))
-      .when(Boolean(selected && item.tabId), (el) =>
+      .when(Boolean(elapsed), (el) => el.child(div().text_size(11).text_color(t.dim).child(elapsed)))
+      .when(Boolean(selected && item.tabId && !item.isAgent), (el) =>
         el.child(
           h_flex()
             .id(`${pillKey}-close`)
@@ -2086,10 +2439,10 @@ function renderCardHeader(view, p, cx) {
             .flex_none()
             .text_color(t.dim)
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Close tab")
+            .tooltip("Close shell tab")
             .on_mouse_down("left", stop)
-            .on_click((_e, cx) => {
-              cx.stop_propagation();
+            .on_click((_e, clickCx) => {
+              clickCx.stop_propagation();
               attempt(() => run("tab.close", { id: item.tabId }));
             })
             .child(wallIcon("close", 10)),
@@ -2097,67 +2450,101 @@ function renderCardHeader(view, p, cx) {
       );
   };
 
-  let tabAreaChildren;
+  const leafIdForWidth = p.leafId || findLeafBySlotKey(saved?.splitTree, slotKeyOf(slotObj))?.id || "";
+  const gridBox = saved?.splitTree ? wallGridBounds(saved.splitTree, prefs) : { w: shared(SIZE_KEY)?.width || 1280, h: 800 };
+  const leafRect =
+    !isMaximized && saved?.splitTree && leafIdForWidth
+      ? computeTreeRects(saved.splitTree, 0, 0, gridBox.w, gridBox.h).leaves.find((l) => l.id === leafIdForWidth)
+      : null;
+  const tileWidthPx = isMaximized ? gridBox.w : leafRect?.w ?? gridBox.w / Math.max(1, Math.min(3, totalSlots));
+  const totalPillBudget = pillBudgetForWidth(tileWidthPx, {
+    merged: isMultiMachine,
+    remoteChip: !isMultiMachine && Boolean(primarySpace?.machine),
+  });
+  const maxLabelLen = tileWidthPx < 520 ? 10 : tileWidthPx < 760 ? 12 : 14;
+
+  const pickVisibleItems = (list, cap) => {
+    const safeCap = Math.max(1, cap);
+    if (list.length <= safeCap) return { shown: list, extra: 0 };
+    const activeIdx = list.findIndex((it) => it.terminal === p.terminal);
+    if (activeIdx < 0 || activeIdx < safeCap) return { shown: list.slice(0, safeCap), extra: list.length - safeCap };
+    return { shown: [...list.slice(0, safeCap - 1), list[activeIdx]], extra: list.length - safeCap };
+  };
+
+  const tabAreaChildren = [];
   if (isMultiMachine) {
-    // Group tabs visibly by machine inside the unified tile
-    tabAreaChildren = machineGroups.map((mg, gIdx) => {
+    // Calm inline machine dot before each machine's first pill (no boxes-in-boxes)
+    const perGroupBase = Math.max(1, Math.floor(totalPillBudget / machineGroups.length));
+    let remainder = Math.max(0, totalPillBudget - perGroupBase * machineGroups.length);
+    machineGroups.forEach((mg, gIdx) => {
+      if (gIdx > 0) tabAreaChildren.push(div().w(1).h(12).flex_none().bg(t.border));
       const counts = new Map();
       for (const it of mg.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
       const hasActive = mg.items.some((it) => it.terminal === p.terminal);
-      const shown = mg.items.slice(0, 4);
-      const extra = mg.items.length - shown.length;
-      return h_flex()
-        .id(`wall-mg-${slotIdx}-${gIdx}`)
-        .h(24)
-        .px(4)
-        .gap(3)
-        .rounded(6)
-        .items_center()
-        .flex_none()
-        .bg(withAlpha(mg.color, hasActive ? "1c" : "0e"))
-        .border(1)
-        .border_color(withAlpha(mg.color, hasActive ? "88" : "33"))
-        .child(
-          h_flex()
-            .gap(3)
-            .px(2)
-            .items_center()
+      const cap = perGroupBase + (hasActive && remainder > 0 ? (remainder--, 1) : 0);
+      const { shown, extra } = pickVisibleItems(mg.items, cap);
+      tabAreaChildren.push(
+        h_flex()
+          .id(`wall-mdot-${slotIdx}-${gIdx}`)
+          .gap(4)
+          .items_center()
+          .flex_none()
+          .tooltip(`Machine: ${mg.label}`)
+          .child(div().size(6).rounded(3).bg(mg.color))
+          .child(div().text_size(11).font_medium().text_color(mg.color).child(mg.label)),
+      );
+      for (let i = 0; i < shown.length; i++) {
+        tabAreaChildren.push(renderTabPill(shown[i], `wall-mpill-${slotIdx}-${gIdx}-${i}`, counts, Math.min(12, maxLabelLen)));
+      }
+      if (extra > 0) {
+        tabAreaChildren.push(
+          div()
+            .px(4)
+            .text_size(11)
+            .text_color(t.dim)
             .flex_none()
-            .child(div().size(5).rounded(3).bg(mg.color))
-            .child(div().text_size(9.5).font_semibold().text_color(mg.color).child(mg.label)),
-        )
-        .children(shown.map((it, i) => renderTabPill(it, `wall-mpill-${slotIdx}-${gIdx}-${i}`, counts, 12)))
-        .when(extra > 0, (el) => el.child(div().text_size(9.5).text_color(t.dim).child(`+${extra}`)));
+            .tooltip(`${extra} more ${extra === 1 ? "tab" : "tabs"} on ${mg.label}`)
+            .child(`+${extra}`),
+        );
+      }
     });
   } else {
     const counts = new Map();
     for (const it of items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
-    const shown = items.slice(0, 6);
-    tabAreaChildren = shown.map((it, i) => renderTabPill(it, `wall-pill-${slotIdx}-${i}`, counts, 15));
-    if (items.length > 6) {
-      tabAreaChildren.push(div().text_size(10).text_color(t.dim).child(`+${items.length - 6}`));
+    const { shown, extra } = pickVisibleItems(items, totalPillBudget);
+    for (let i = 0; i < shown.length; i++) {
+      tabAreaChildren.push(renderTabPill(shown[i], `wall-pill-${slotIdx}-${i}`, counts, maxLabelLen));
+    }
+    if (extra > 0) {
+      tabAreaChildren.push(
+        div()
+          .px(4)
+          .text_size(11)
+          .text_color(t.dim)
+          .flex_none()
+          .tooltip(`${extra} more ${extra === 1 ? "tab" : "tabs"} in this space`)
+          .child(`+${extra}`),
+      );
     }
   }
 
   const displayName = primarySpace?.name ?? slotObj.name ?? p.spaceId;
-  // In-tile "+" button to launch a new terminal or agent tab directly inside this tile's space
+  // Kept outside the overflow_hidden pill strip so "+" NEVER gets clipped on narrow tiles
   const targetNewTabSpaceId = activeItem?.spaceId ?? primarySpace?.id ?? p.spaceId;
-  tabAreaChildren.push(
-    h_flex()
-      .id(`wall-newtab-${slotIdx}`)
-      .size(22)
-      .rounded(6)
-      .items_center()
-      .justify_center()
-      .flex_none()
-      .cursor_pointer()
-      .text_color(t.muted)
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(isMultiMachine ? `New tab in ${displayName} (pick machine & agent)` : `New tab in ${displayName}`)
-      .on_mouse_down("left", stop)
-      .on_click(() => attempt(() => openNewTabMenu(slotIdx, targetNewTabSpaceId)))
-      .child(wallIcon("plus", 13)),
-  );
+  const newTabBtn = h_flex()
+    .id(`wall-newtab-${slotIdx}`)
+    .size(22)
+    .rounded(6)
+    .items_center()
+    .justify_center()
+    .flex_none()
+    .cursor_pointer()
+    .text_color(t.muted)
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .tooltip(isMultiMachine ? `New tab in ${displayName} (pick machine & agent)` : `New tab in ${displayName}`)
+    .on_mouse_down("left", stop)
+    .on_click(() => attempt(() => openNewTabMenu(slotIdx, targetNewTabSpaceId)))
+    .child(wallIcon("plus", 13));
 
   const iconAction = (id, label, tip, onClick, active = false) =>
     h_flex()
@@ -2275,7 +2662,7 @@ function renderCardHeader(view, p, cx) {
       .justify_center()
       .flex_none()
       .text_size(10.5)
-      .when(hot, (el) => el.bg(t.accent).text_color("#ffffff").font_semibold())
+      .when(hot, (el) => el.bg(t.accent).text_color(contrastTextOn(t.accent)).font_semibold())
       .when(!hot, (el) => el.bg(t.raised).border(1).border_color(t.border).text_color(t.muted))
       .child(label);
   };
@@ -2382,7 +2769,7 @@ function renderCardHeader(view, p, cx) {
           )
           // Divider
           .child(div().w(1).h(12).flex_none().bg(t.border))
-          // Per-space (or per-machine grouped) live tab & agent pills
+          // Per-space (or per-machine grouped) live tab & agent pills — shrinks cleanly while "+" stays pinned
           .child(
             h_flex()
               .flex_1()
@@ -2392,10 +2779,11 @@ function renderCardHeader(view, p, cx) {
               .overflow_hidden()
               .children(tabAreaChildren),
           )
+          .child(newTabBtn)
           // Right window-management actions (decluttered: seams own split/swap/merge/resize!)
           .child(
             h_flex()
-              .gap(2)
+              .gap(4)
               .flex_none()
               .items_center()
               .when(canPromote, (el) => el.child(iconAction(`wall-hero-${slotIdx}`, "★", "Promote tile to Hero", () => promoteWallSlot(slotIdx))))
@@ -2403,16 +2791,16 @@ function renderCardHeader(view, p, cx) {
                 el.child(
                   iconAction(
                     `wall-max-${slotIdx}`,
-                    wallIcon(isMaximized ? "restore" : "maximize", 14),
-                    isMaximized ? "Restore multi-tile grid" : "Maximize tile inside Space Wall",
+                    wallIcon(isMaximized ? "restore" : "maximize", 13),
+                    isMaximized ? "Restore multi-tile grid (double-click header)" : "Maximize tile in Space Wall (double-click header)",
                     () => toggleMaximizeForSlot(slotIdx),
                     isMaximized,
                   ),
                 ),
               )
-              .child(iconAction(`wall-zoom-${slotIdx}`, wallIcon("expand", 14), "Open in normal Herdr view", zoomIntoCard))
+              .child(iconAction(`wall-zoom-${slotIdx}`, wallIcon("expand", 13), "Focus this pane and exit Space Wall", zoomIntoCard))
               .when(canRemove, (el) =>
-                el.child(iconAction(`wall-rm-${slotIdx}`, wallIcon("close", 14), "Merge / close tile", dismissCard)),
+                el.child(iconAction(`wall-rm-${slotIdx}`, wallIcon("minus", 13), "Remove from wall (space keeps running)", dismissCard)),
               ),
           );
 
@@ -2422,9 +2810,15 @@ function renderCardHeader(view, p, cx) {
     .bg(effectiveBg)
     .border_b(1)
     .border_color(t.border)
+    .on_mouse_down("left", (e) => {
+      if (e.click_count === 2 && (totalSlots > 1 || isMaximized)) {
+        attempt(() => toggleMaximizeForSlot(slotIdx));
+        return;
+      }
+      if (canDragTile) attempt(() => startTileDrag(e));
+    })
     .when(canDragTile, (el) =>
       el
-        .on_mouse_down("left", (e) => attempt(() => startTileDrag(e)))
         .on_window_mouse_move((e) => attempt(() => moveTileDrag(e)))
         .on_window_mouse_up("left", () => attempt(() => finishTileDrag(false))),
     )
@@ -2436,6 +2830,7 @@ function renderCardHeader(view, p, cx) {
 function renderCatLounge() {
   const t = theme();
   const dark = isDarkHex(t.background);
+  const prefs = getPrefs();
   const sp = spaces();
   const ag = agents();
   const saved = shared(STATE_KEY);
@@ -2447,12 +2842,22 @@ function renderCatLounge() {
   const spaceOrder = new Map(sp.map((s, i) => [s.id, i]));
   const onWallTerms = new Set((saved?.slots ?? []).map((s) => s.terminal));
 
-  const sorted = [...ag].sort((a, b) => (spaceOrder.get(a.space) ?? 999) - (spaceOrder.get(b.space) ?? 999));
+  const attentionOnly = prefs.loungeMode === "attention";
+  const rank = (st) => (st === "blocked" ? 0 : st === "done" ? 1 : st === "working" ? 2 : 3);
+  const baseSorted = [...ag].sort((a, b) => {
+    const rd = rank(a.status) - rank(b.status);
+    if (rd !== 0) return rd;
+    return (spaceOrder.get(a.space) ?? 999) - (spaceOrder.get(b.space) ?? 999);
+  });
+  const visible = attentionOnly ? baseSorted.filter((a) => a.status === "blocked" || a.status === "done") : baseSorted;
 
-  const workingCount = sorted.filter((a) => a.status === "working").length;
-  const blockedCount = sorted.filter((a) => a.status === "blocked").length;
+  // Disambiguate repeated fallback names (e.g. multiple unnamed agents in the same space)
+  const rawNames = visible.map((a) => labels.get(a.address)?.name || spaceById.get(a.space)?.name || a.space_name || "space");
+  const nameTotals = new Map();
+  for (const n of rawNames) nameTotals.set(n, (nameTotals.get(n) ?? 0) + 1);
+  const nameSeen = new Map();
 
-  const chips = sorted.map((agent, idx) => {
+  const chips = visible.map((agent, idx) => {
     const space = spaceById.get(agent.space);
     const { hex: accent, breed } = spaceColorInfo(space ?? { id: agent.space, name: agent.space_name });
     const mColor = machineColorHex(space?.machine, dark);
@@ -2460,56 +2865,68 @@ function renderCatLounge() {
     const isBlocked = agent.status === "blocked";
     const onWall = onWallTerms.has(agent.address);
     const elapsed = formatElapsed(agent.since, now);
-    const iconEl = programIcon(t, agent.program, 11);
     const tag = labels.get(agent.address);
     const spaceName = space?.name ?? agent.space_name ?? "space";
-    const rawName = tag?.name || spaceName;
-    const label = [...rawName].length > 13 ? `${[...rawName].slice(0, 12).join("")}…` : rawName;
+    const baseName = rawNames[idx];
+    const seq = (nameSeen.get(baseName) ?? 0) + 1;
+    nameSeen.set(baseName, seq);
+    const displayLabel = (nameTotals.get(baseName) ?? 0) > 1 ? `${baseName} #${seq}` : baseName;
+    const label = [...displayLabel].length > 14 ? `${[...displayLabel].slice(0, 13).join("")}…` : displayLabel;
     const description = [tag?.name, spaceName, tag?.info].filter(Boolean).join(" · ");
     const stateText =
       agent.status === "blocked" ? "needs you!" : agent.status === "working" ? "coding" : agent.status === "done" ? "done" : "napping";
 
     return h_flex()
       .id(`wall-cat-${idx}`)
-      .h(28)
+      .h(24)
       .px(6)
-      .gap(5)
-      .rounded(8)
+      .gap(4)
+      .rounded(6)
       .items_center()
       .flex_none()
       .cursor_pointer()
-      .border(1)
-      .when(isBlocked, (el) => el.bg(withAlpha(t.blocked, "22")).border_color(withAlpha(t.blocked, "88")))
-      .when(!isBlocked && isFocused, (el) => el.bg(withAlpha(accent, "28")).border_color(t.accent))
-      .when(!isBlocked && !isFocused && onWall, (el) => el.bg(t.raised).border_color(t.border))
-      .when(!isBlocked && !isFocused && !onWall, (el) => el.bg(t.chrome).border_color(t.border).opacity(0.8))
+      .when(isBlocked, (el) => el.bg(withAlpha(t.blocked, "1c")))
+      .when(!isBlocked && isFocused, (el) => el.bg(withAlpha(accent, "20")))
+      .when(!isBlocked && !isFocused, (el) => el.bg("#00000000").opacity(onWall ? 1 : 0.78))
       .hover((s) => s.bg(t.hover).opacity(1))
       .tooltip(`${description} (${machineLabel(space?.machine)}) · ${agent.program?.name ?? agent.app ?? "agent"} · ${stateText}${elapsed ? ` (${elapsed})` : ""}`)
       .on_mouse_down("left", stop)
       .on_click(() => attempt(() => jumpToAgent(agent)))
-      .child(image(catSpritePath(breed, agent.status)).w(24).h(24).flex_none())
-      .when(Boolean(iconEl), (el) => el.child(iconEl))
+      .child(image(catSpritePath(breed, agent.status)).w(20).h(20).flex_none())
       .child(
         div()
-          .text_size(11)
-          .when(isFocused || isBlocked, (el) => el.font_semibold().text_color(isBlocked ? t.blocked : t.foreground))
-          .when(!isFocused && !isBlocked, (el) => el.font_medium().text_color(t.foreground))
+          .text_size(12)
+          .when(isBlocked, (el) => el.font_semibold().text_color(t.blocked))
+          .when(!isBlocked && isFocused, (el) => el.font_semibold().text_color(t.foreground))
+          .when(!isBlocked && !isFocused, (el) => el.text_color(t.foreground))
           .child(label),
       )
       .when(Boolean(space?.machine), (el) =>
-        el.child(div().text_size(9.5).font_medium().text_color(mColor).child(`@${space.machine}`)),
-      )
-      .when(Boolean(elapsed), (el) => el.child(div().text_size(9.5).text_color(t.dim).child(elapsed)));
+        el.child(div().size(5).rounded(3).flex_none().bg(mColor)),
+      );
   });
 
-  const summaryParts = [`${sorted.length} ${sorted.length === 1 ? "cat" : "cats"}`];
-  if (workingCount) summaryParts.push(`${workingCount} coding`);
-  if (blockedCount) summaryParts.push(`${blockedCount} meowing`);
+  const modeBtn = (id, label, active, nextMode, tip) =>
+    h_flex()
+      .id(id)
+      .h(20)
+      .px(6)
+      .rounded(6)
+      .items_center()
+      .flex_none()
+      .cursor_pointer()
+      .text_size(11)
+      .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tip)
+      .on_mouse_down("left", stop)
+      .on_click(() => attempt(() => refreshWallFromPrefs({ loungeMode: nextMode })))
+      .child(label);
 
   return h_flex()
     .id("space-wall-cat-lounge")
     .size_full()
-    .px(10)
+    .px(12)
     .gap(8)
     .items_center()
     .bg(t.chrome)
@@ -2517,10 +2934,12 @@ function renderCatLounge() {
     .border_color(t.border)
     .child(
       h_flex()
-        .gap(5)
+        .gap(4)
         .items_center()
         .flex_none()
         .child(div().text_size(11).font_semibold().text_color(t.muted).child("Cat Lounge"))
+        .child(modeBtn("wall-lounge-attn", "Attention", attentionOnly, "attention", "Show only agents that need attention (blocked or done)"))
+        .child(modeBtn("wall-lounge-all", `All (${ag.length})`, !attentionOnly, "all", "Show all live agents across all spaces"))
         .child(div().w(1).h(12).bg(t.border)),
     )
     .child(
@@ -2528,26 +2947,22 @@ function renderCatLounge() {
         .id("space-wall-lounge-strip")
         .flex_1()
         .min_w(0)
-        .gap(5)
+        .gap(4)
         .items_center()
         .overflow_x_scrollbar()
         .children(chips)
-        .when(!chips.length, (el) => el.child(div().text_size(11).text_color(t.dim).child("All quiet — no live agents yet."))),
-    )
-    .child(
-      div()
-        .flex_none()
-        .px(7)
-        .py(2)
-        .rounded(99)
-        .bg(t.raised)
-        .text_size(10.5)
-        .text_color(t.muted)
-        .child(summaryParts.join(" · ")),
+        .when(!chips.length, (el) =>
+          el.child(
+            div()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(attentionOnly && ag.length > 0 ? "All caught up — no agents need attention." : "All quiet — no live agents yet."),
+          ),
+        ),
     );
 }
 
-function renderSpacePicker(p) {
+function renderSpacePicker(view, p, cx) {
   const t = theme();
   const dark = isDarkHex(t.background);
   const prefs = getPrefs();
@@ -2558,12 +2973,7 @@ function renderSpacePicker(p) {
   const slots = saved?.slots ?? [];
   const showMergeToggle = hasMergeableSpaces(sp);
 
-  // Publish visual wall order so Herdr's agent.next / agent.prev / agent.select follow Space Wall
-  if (slots.length && ag.length && !checking()) {
-    const onWall = slots.map((s) => s.terminal).filter((addr) => ag.some((a) => a.address === addr));
-    const rest = ag.map((a) => a.address).filter((addr) => !onWall.includes(addr));
-    setAgentOrder([...onWall, ...rest]);
-  }
+  syncAgentOrder(slots, ag);
   const isAdd = p.slot === "add";
   const isSplit = p.slot === "split" && Boolean(p.splitLeafId && p.splitSide);
   const splitTargetLeaf = isSplit ? listTreeLeaves(saved?.splitTree).find((l) => l.id === p.splitLeafId) : null;
@@ -2588,15 +2998,15 @@ function renderSpacePicker(p) {
     const urgent = groupUrgentStatus(groupSpaces, items);
 
     const badgeText = isCurrent
-      ? "Target"
+      ? "This tile"
       : isSplit
         ? slotIdx >= 0
           ? "Move here"
-          : "Split"
+          : "Add here"
         : slotIdx >= 0
           ? `Swap #${slotIdx + 1}`
           : isAdd
-            ? "Add"
+            ? "Add here"
             : "Load";
     const disabled = isCurrent || (isAdd && slotIdx >= 0);
 
@@ -2685,8 +3095,9 @@ function renderSpacePicker(p) {
           .flex_none()
           .text_size(11)
           .font_medium()
-          .when(slotIdx < 0 && !isCurrent, (el) => el.bg(withAlpha(t.accent, "22")).text_color(t.accent))
-          .when(slotIdx >= 0 || isCurrent, (el) => el.bg(t.raised).text_color(t.muted))
+          .when(slotIdx < 0 && !isCurrent, (el) => el.bg(withAlpha(t.accent, "20")).text_color(t.accent))
+          .when(slotIdx >= 0 && !isCurrent, (el) => el.bg(t.raised).text_color(t.muted))
+          .when(isCurrent, (el) => el.bg("#00000000").text_color(t.dim))
           .child(badgeText),
       );
   };
@@ -2720,16 +3131,40 @@ function renderSpacePicker(p) {
     }
   }
 
+  const fallbackNewName = suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(slots, sp));
+  const newSpaceDraft = typeof view?.newSpaceName === "string" ? view.newSpaceName : "";
+  const pendingSpawn = isPendingSpawnLive(shared(PENDING_TAB_KEY), Date.now());
+  const submitNewSpaceFromPicker = () =>
+    startNewSpaceRequest(
+      {
+        slotTarget: p.slot,
+        splitLeafId: isSplit ? p.splitLeafId : null,
+        splitSide: isSplit ? p.splitSide : null,
+      },
+      newSpaceDraft,
+      fallbackNewName,
+      sp,
+      { onSubmitted: () => closeOverlay(p.overlay) },
+    );
+
   return v_flex()
     .id("space-wall-picker")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e) => {
+        handleNewSpaceKey(e, view, cx, {
+          onSubmit: submitNewSpaceFromPicker,
+          onEscape: () => closeOverlay(p.overlay),
+        });
+      }),
+    )
     .size_full()
     .bg(t.popover)
     .p(12)
     .gap(8)
     .child(
       v_flex()
-        .gap(3)
-        .pb(6)
+        .gap(5)
+        .pb(8)
         .border_b(1)
         .border_color(t.border)
         .child(
@@ -2755,90 +3190,58 @@ function renderSpacePicker(p) {
             )
             .child(
               h_flex()
-                .gap(6)
+                .id("wall-picker-close")
+                .size(24)
+                .rounded(6)
                 .items_center()
+                .justify_center()
                 .flex_none()
-                .child(
-                  h_flex()
-                    .id("wall-picker-newspace")
-                    .h(24)
-                    .px(8)
-                    .gap(4)
-                    .rounded(6)
-                    .bg(withAlpha(t.accent, "1c"))
-                    .border(1)
-                    .border_color(withAlpha(t.accent, "55"))
-                    .items_center()
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_size(11)
-                    .font_medium()
-                    .text_color(t.accent)
-                    .hover((s) => s.bg(withAlpha(t.accent, "2e")))
-                    .tooltip("Create a new space and add it to the wall")
-                    .on_click(() =>
-                      attempt(() => {
-                        const beforeSpaces = sp.map((s) => s.id);
-                        setShared(PENDING_TAB_KEY, {
-                          kind: "space",
-                          slotTarget: p.slot,
-                          splitLeafId: isSplit ? p.splitLeafId : null,
-                          splitSide: isSplit ? p.splitSide : null,
-                          beforeSpaces,
-                          at: Date.now(),
-                        });
-                        closeOverlay(p.overlay);
-                        run("space.new", { focus: false });
-                      }),
-                    )
-                    .child(svg("mods/workspace-chrome/plus.svg").size(11))
-                    .child("New space"),
-                )
-                .child(
-                  h_flex()
-                    .id("wall-picker-reset")
-                    .h(24)
-                    .px(8)
-                    .rounded(6)
-                    .bg(t.raised)
-                    .border(1)
-                    .border_color(t.border)
-                    .items_center()
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_size(11)
-                    .text_color(t.muted)
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .tooltip("Restore default auto-picked wall slots & equal sizes")
-                    .on_click(() =>
-                      attempt(() => {
-                        closeOverlay(p.overlay);
-                        resetWallSlots();
-                      }),
-                    )
-                    .child("Reset wall"),
-                )
-                .child(
-                  h_flex()
-                    .id("wall-picker-close")
-                    .size(24)
-                    .rounded(6)
-                    .items_center()
-                    .justify_center()
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_color(t.muted)
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .on_click(() => closeOverlay(p.overlay))
-                    .child(svg("mods/pane/close.svg").size(13)),
-                ),
+                .cursor_pointer()
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => closeOverlay(p.overlay))
+                .child(svg("mods/pane/close.svg").size(13)),
             ),
         )
         .child(
           div()
             .text_size(11)
             .text_color(t.muted)
-            .child("Pick an off-wall space to load it, or an on-wall space to swap."),
+            .child("Pick an off-wall space to load it, an on-wall space to swap, or create one below."),
+        )
+        .child(
+          div()
+            .pt(2)
+            .child(
+              renderNewSpaceBar({
+                idPrefix: "wall-picker",
+                draft: newSpaceDraft,
+                placeholder: fallbackNewName,
+                active: Boolean(view?.nameActive),
+                pending: pendingSpawn,
+                t,
+                height: 28,
+                submitTip: `Create space "${newSpaceDraft.trim() || fallbackNewName}" and add it to the wall`,
+                onFocus: () => {
+                  if (view?.handle) {
+                    view.handle.focus();
+                    view.nameActive = true;
+                    cx.notify();
+                  }
+                },
+                onClear: () => {
+                  if (view) {
+                    view.newSpaceName = "";
+                    if (view.handle) {
+                      view.handle.focus();
+                      view.nameActive = true;
+                    }
+                    cx.notify();
+                  }
+                },
+                onSubmit: submitNewSpaceFromPicker,
+              }),
+            ),
         ),
     )
     .child(v_flex().flex_1().min_h(0).gap(3).overflow_y_scrollbar().children(listChildren));
@@ -2899,6 +3302,10 @@ function renderNewTabMenu(view, p) {
 
   const launchTab = (argv) => {
     if (!targetSpace) return;
+    if (isPendingSpawnLive(shared(PENDING_TAB_KEY), Date.now())) {
+      notify({ title: "Space Wall", body: "Still creating the previous tab or space — please wait a moment.", level: "info" });
+      return;
+    }
     const before = terminalsForSpace(targetSpace, ps, ag).map((i) => i.terminal);
     setShared(PENDING_TAB_KEY, { kind: "tab", slotIdx, spaceId: targetSpace.id, before, at: Date.now() });
     closeOverlay(p.overlay);
@@ -3029,214 +3436,6 @@ function renderNewTabMenu(view, p) {
               .text_size(11.5)
               .text_color(t.dim)
               .child(failed ? "Could not check installed agents" : "Checking installed agents…"),
-          ),
-        ),
-    );
-}
-
-function renderSplitMenu(p) {
-  const t = theme();
-  const saved = shared(STATE_KEY);
-  const slots = saved?.slots ?? [];
-  const slotIdx = Number(p.slot);
-  const slotObj = slots[slotIdx];
-  const sp = spaces();
-  const ps = panes();
-  const ag = agents();
-  if (!slotObj) return div().bg(t.popover).p(10).text_size(12).text_color(t.muted).child("Tile no longer active.");
-
-  const groupSpaces = resolveSlotSpaces(slotObj, sp);
-  const primarySpace = groupSpaces[0] ?? sp.find((s) => s.id === slotObj.spaceId);
-  const displayName = primarySpace?.name ?? slotObj.name ?? "tile";
-  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
-  const items = terminalsForGroup(groupSpaces, ps, ag).map((item) => labelTab(item, labels));
-  const onWallTerms = new Set(slots.map((s) => s.terminal));
-  const extraTabs = items.filter((it) => it.terminal && !onWallTerms.has(it.terminal)).slice(0, 4);
-  const synced = currentSyncedTree(saved, layout());
-  const leafId = p.leafId || findLeafBySlotKey(synced, slotKeyOf(slotObj))?.id || "";
-  const canMerge = slots.length > 1 && Boolean(leafId);
-
-  const dirBtn = (side, glyph, label) =>
-    h_flex()
-      .id(`wall-sm-dir-${side}`)
-      .flex_1()
-      .h(28)
-      .px(8)
-      .gap(5)
-      .rounded(6)
-      .bg(t.raised)
-      .border(1)
-      .border_color(t.border)
-      .items_center()
-      .justify_center()
-      .cursor_pointer()
-      .text_size(11.5)
-      .font_medium()
-      .text_color(t.foreground)
-      .hover((s) => s.bg(withAlpha(t.accent, "22")).border_color(t.accent).text_color(t.accent))
-      .on_mouse_down("left", stop)
-      .on_click(() =>
-        attempt(() => {
-          closeOverlay(p.overlay);
-          openSplitPickerFor(leafId, side, slotIdx);
-        }),
-      )
-      .child(glyph)
-      .child(label);
-
-  const splitWithTab = (it, side) => {
-    const spaceIds = groupSpaces.map((s) => s.id);
-    const newSlot = {
-      key: `term:${it.terminal}`,
-      name: displayName,
-      spaceId: it.spaceId ?? primarySpace?.id ?? slotObj.spaceId,
-      spaceIds: spaceIds.length ? spaceIds : [slotObj.spaceId],
-      terminal: it.terminal,
-      perTerminal: true,
-    };
-    closeOverlay(p.overlay);
-    splitTileWithSlot(leafId, side, newSlot, `split ${side} with ${it.tabName}`);
-  };
-
-  const tabSectionH = extraTabs.length ? 26 + extraTabs.length * 30 : 0;
-  const totalH = 178 + tabSectionH + (canMerge ? 32 : 0);
-
-  return v_flex()
-    .id("space-wall-split-menu")
-    .w_full()
-    .h(totalH)
-    .bg(t.popover)
-    .p(8)
-    .gap(6)
-    .child(
-      div()
-        .px(4)
-        .pb(4)
-        .border_b(1)
-        .border_color(t.border)
-        .truncate()
-        .text_size(11.5)
-        .font_semibold()
-        .text_color(t.muted)
-        .child(`Split / arrange · ${displayName}`),
-    )
-    .child(div().px(4).text_size(10.5).font_semibold().text_color(t.dim).child("Split with a space"))
-    .child(h_flex().gap(6).child(dirBtn("left", "←", "Left")).child(dirBtn("right", "→", "Right")))
-    .child(h_flex().gap(6).child(dirBtn("top", "↑", "Above")).child(dirBtn("bottom", "↓", "Below")))
-    .when(extraTabs.length > 0, (el) =>
-      el.child(
-        v_flex()
-          .gap(3)
-          .pt(4)
-          .border_t(1)
-          .border_color(t.border)
-          .child(div().px(4).text_size(10.5).font_semibold().text_color(t.dim).child("Split with tab in this space"))
-          .children(
-            extraTabs.map((it, i) => {
-              const iconEl = programIcon(t, it.program, 11);
-              return h_flex()
-                .id(`wall-sm-tab-${i}`)
-                .h(26)
-                .px(6)
-                .gap(5)
-                .rounded(6)
-                .items_center()
-                .hover((s) => s.bg(t.hover))
-                .child(statusBadge(t, it.status, true))
-                .when(Boolean(iconEl), (rowEl) => rowEl.child(iconEl))
-                .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(it.tabName))
-                .child(
-                  h_flex()
-                    .id(`wall-sm-tab-r-${i}`)
-                    .size(20)
-                    .rounded(4)
-                    .bg(t.raised)
-                    .border(1)
-                    .border_color(t.border)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(11)
-                    .text_color(t.muted)
-                    .hover((s) => s.bg(withAlpha(t.accent, "24")).border_color(t.accent).text_color(t.accent))
-                    .tooltip(`Split ${it.tabName} to the right`)
-                    .on_mouse_down("left", stop)
-                    .on_click(() => attempt(() => splitWithTab(it, "right")))
-                    .child("→"),
-                )
-                .child(
-                  h_flex()
-                    .id(`wall-sm-tab-b-${i}`)
-                    .size(20)
-                    .rounded(4)
-                    .bg(t.raised)
-                    .border(1)
-                    .border_color(t.border)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(11)
-                    .text_color(t.muted)
-                    .hover((s) => s.bg(withAlpha(t.accent, "24")).border_color(t.accent).text_color(t.accent))
-                    .tooltip(`Split ${it.tabName} below`)
-                    .on_mouse_down("left", stop)
-                    .on_click(() => attempt(() => splitWithTab(it, "bottom")))
-                    .child("↓"),
-                );
-            }),
-          ),
-      ),
-    )
-    .child(
-      v_flex()
-        .gap(3)
-        .pt(4)
-        .border_t(1)
-        .border_color(t.border)
-        .child(
-          h_flex()
-            .id("wall-sm-arrange")
-            .h(28)
-            .px(8)
-            .gap(6)
-            .rounded(6)
-            .items_center()
-            .cursor_pointer()
-            .text_size(11.5)
-            .text_color(t.foreground)
-            .hover((s) => s.bg(t.selected))
-            .on_mouse_down("left", stop)
-            .on_click(() =>
-              attempt(() => {
-                closeOverlay(p.overlay);
-                openArrangeDialog({ selectedLeafId: leafId, movingLeafId: slots.length > 1 ? leafId : "" });
-              }),
-            )
-            .child("◫")
-            .child(slots.length > 1 ? "Move / dock in Arrange…" : "Open Arrange canvas…"),
-        )
-        .when(canMerge, (el) =>
-          el.child(
-            h_flex()
-              .id("wall-sm-merge")
-              .h(28)
-              .px(8)
-              .gap(6)
-              .rounded(6)
-              .items_center()
-              .cursor_pointer()
-              .text_size(11.5)
-              .text_color(t.muted)
-              .hover((s) => s.bg(withAlpha(t.blocked, "1c")).text_color(t.blocked))
-              .on_mouse_down("left", stop)
-              .on_click(() =>
-                attempt(() => {
-                  closeOverlay(p.overlay);
-                  removeTileFromWall(leafId, `merge / close ${displayName}`);
-                }),
-              )
-              .child(svg("mods/pane/close.svg").size(11))
-              .child("Merge / close tile"),
           ),
         ),
     );
@@ -3604,22 +3803,10 @@ function renderArrangeDialog(view, p, cx) {
             )
             .child(
               h_flex()
-                .gap(5)
+                .gap(6)
                 .items_center()
                 .flex_none()
-                .child(actionBtn("wall-arr-eq", "= Equalize", () => equalizeWall(), { tip: "Reset all split weights evenly" }))
-                .child(
-                  actionBtn("wall-arr-undo", "↩ Undo", () => undoWall(), {
-                    disabled: !canUndo,
-                    tip: canUndo ? `Undo ${lastUndo}` : "Nothing to undo",
-                  }),
-                )
-                .child(
-                  actionBtn("wall-arr-redo", "↪ Redo", () => redoWall(), {
-                    disabled: !canRedo,
-                    tip: canRedo ? `Redo ${lastRedo}` : "Nothing to redo",
-                  }),
-                )
+                .child(actionBtn("wall-arr-eq", "Equalize", () => equalizeWall(), { tip: "Reset all split weights evenly" }))
                 .child(
                   h_flex()
                     .id("wall-arr-close")
@@ -3695,61 +3882,17 @@ function renderArrangeDialog(view, p, cx) {
         .child(
           actionBtn(
             "wall-arr-merge",
-            "Merge / remove",
+            "Remove tile",
             () => {
-              removeTileFromWall(view.selectedLeafId, `merge / close ${selInfo.name}`);
+              removeTileFromWall(view.selectedLeafId, `remove ${selInfo.name}`);
               view.movingLeafId = "";
               cx.notify();
             },
-            { danger: true, disabled: !canRemoveSel, tip: "Remove this tile and expand neighbors into its space" },
+            { danger: true, disabled: !canRemoveSel, tip: "Remove this tile from the wall (space keeps running)" },
           ),
         )
         .child(div().flex_1())
-        .child(div().text_size(10.5).text_color(t.dim).child("Split:"))
-        .child(
-          actionBtn(
-            "wall-arr-sl",
-            "+ ←",
-            () => {
-              closeOverlay(p.overlay);
-              openSplitPickerFor(view.selectedLeafId, "left", selInfo.idx);
-            },
-            { tip: "Split left of selected tile" },
-          ),
-        )
-        .child(
-          actionBtn(
-            "wall-arr-sr",
-            "+ →",
-            () => {
-              closeOverlay(p.overlay);
-              openSplitPickerFor(view.selectedLeafId, "right", selInfo.idx);
-            },
-            { tip: "Split right of selected tile" },
-          ),
-        )
-        .child(
-          actionBtn(
-            "wall-arr-st",
-            "+ ↑",
-            () => {
-              closeOverlay(p.overlay);
-              openSplitPickerFor(view.selectedLeafId, "top", selInfo.idx);
-            },
-            { tip: "Split above selected tile" },
-          ),
-        )
-        .child(
-          actionBtn(
-            "wall-arr-sb",
-            "+ ↓",
-            () => {
-              closeOverlay(p.overlay);
-              openSplitPickerFor(view.selectedLeafId, "bottom", selInfo.idx);
-            },
-            { tip: "Split below selected tile" },
-          ),
-        ),
+        .child(div().text_size(11).text_color(t.dim).child("Click any + handle on the selected tile to split")),
     )
     .child(
       v_flex()
@@ -3792,7 +3935,7 @@ function estimateRunSpanPx(tree, runId, dir, siblingsCount, prefs) {
   const rightPad = rightHost ? 0 : OUTER_RAIL_PX;
   const bottomPad = bottomHost ? 0 : OUTER_RAIL_PX;
   const totalW = Math.max(400, (winSize.width || 1280) - rightPad - 8);
-  const totalH = Math.max(300, (winSize.height || 800) - 36 - bottomPad - (prefs.cats ? 38 : 0) - 8);
+  const totalH = Math.max(300, (winSize.height || 800) - 36 - bottomPad - (prefs.cats && prefs.loungeMode !== "off" ? 34 : 0) - 8);
   const seamBudget = SEAM_PX * Math.max(0, (siblingsCount || 2) - 1);
   if (!tree) return Math.max(120, (dir === "row" ? totalW : totalH) - seamBudget);
   const { leaves } = computeTreeRects(tree, 0, 0, totalW, totalH);
@@ -3927,11 +4070,8 @@ function renderSeamBar(view, p, cx) {
       .justify_center()
       .flex_none()
       .cursor_pointer()
-      .bg(t.raised)
-      .border(1)
-      .border_color(t.border)
-      .text_color(t.muted)
-      .opacity(0.84)
+      .when(active, (el) => el.bg(t.raised).border(1).border_color(t.border).text_color(t.muted).opacity(0.95))
+      .when(!active, (el) => el.bg("#00000000").text_color(t.dim).opacity(0.28))
       .when(danger, (el) => el.hover((s) => s.opacity(1).bg(withAlpha(t.blocked, "1c")).border_color(withAlpha(t.blocked, "66")).text_color(t.blocked)))
       .when(!danger, (el) => el.hover((s) => s.opacity(1).bg(t.hover).border_color(t.border).text_color(t.foreground)))
       .tooltip(tip)
@@ -3948,7 +4088,7 @@ function renderSeamBar(view, p, cx) {
       .when(isRow, (el) => el.w(view.drag ? 2 : 1))
       .when(!isRow, (el) => el.h(view.drag ? 2 : 1))
       .rounded(1)
-      .bg(view.drag ? t.accent : active ? withAlpha(t.border, "cc") : withAlpha(t.border, "66"));
+      .bg(view.drag ? t.accent : active ? t.border : withAlpha(t.border, "55"));
 
   const container = (isRow ? v_flex() : h_flex())
     .id(`wall-seam-${p.runId}-${p.index}`)
@@ -3978,17 +4118,16 @@ function renderSeamBar(view, p, cx) {
       .id(id)
       .when(isRightEdge, (b) => b.w(20).h(16))
       .when(!isRightEdge, (b) => b.w(16).h(20))
-      .rounded(8)
+      .rounded(6)
       .items_center()
       .justify_center()
       .flex_none()
       .cursor_pointer()
-      .bg(t.raised)
-      .border(1)
-      .border_color(t.border)
-      .text_color(t.muted)
-      .opacity(0.84)
-      .hover((s) => s.opacity(1).bg(t.hover).border_color(t.border).text_color(t.foreground))
+      .bg(active ? t.raised : "#00000000")
+      .when(active, (b) => b.border(1).border_color(t.border))
+      .text_color(active ? t.foreground : t.muted)
+      .opacity(active ? 0.95 : 0.72)
+      .hover((s) => s.opacity(1).bg(t.hover).border(1).border_color(t.border).text_color(t.foreground))
       .tooltip(isRightEdge ? "Add a new column on the right edge" : "Add a new row on the bottom edge")
       .on_mouse_down("left", stop)
       .on_click((_e, clickCx) => {
@@ -4132,7 +4271,12 @@ function renderSeamMergeMenu(p) {
     .child(choiceBtn("wall-sm-keep-b", "b", bLabel, aLabel, isRow ? "→" : "↓"));
 }
 
-function renderEmptyTile(p) {
+function primarySpaceOfSlots(slots, sp) {
+  const first = (slots ?? []).find((s) => !s?.empty && s?.spaceId);
+  return first ? (sp ?? []).find((x) => x.id === first.spaceId)?.name || "" : "";
+}
+
+function renderEmptyTile(view, p, cx) {
   const t = theme();
   const dark = isDarkHex(t.background);
   const prefs = getPrefs();
@@ -4292,8 +4436,31 @@ function renderEmptyTile(p) {
       .child(div().text_size(10).text_color(t.dim).child(`· ${entry.spaceName}`));
   };
 
+  const fallbackNewName = suggestUniqueSpaceName(sp, focused()?.cwd || primarySpaceOfSlots(slots, sp));
+  const newSpaceDraft = typeof view?.newSpaceName === "string" ? view.newSpaceName : "";
+  const pendingSpawn = isPendingSpawnLive(shared(PENDING_TAB_KEY), Date.now());
+  const submitNewSpaceFromEmpty = () =>
+    startNewSpaceRequest(
+      { emptyKey, leafId },
+      newSpaceDraft,
+      fallbackNewName,
+      sp,
+    );
+
   return v_flex()
     .id(`wall-empty-tile-${emptyKey}`)
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e) => {
+        if (!view.nameActive) return;
+        handleNewSpaceKey(e, view, cx, {
+          onSubmit: submitNewSpaceFromEmpty,
+          onEscape: () => {
+            view.nameActive = false;
+            cx.notify();
+          },
+        });
+      }),
+    )
     .size_full()
     .bg(t.background)
     .child(
@@ -4411,8 +4578,8 @@ function renderEmptyTile(p) {
               .items_center()
               .gap(5)
               .max_w(440)
-              .child(div().text_size(10).font_semibold().text_color(t.dim).child("OFF-WALL SPACES"))
-              .child(h_flex().flex_wrap().justify_center().gap(6).children(offWall.slice(0, 8).map(spaceBtn))),
+              .child(div().text_size(11).font_semibold().text_color(t.dim).child("OFF-WALL SPACES"))
+              .child(h_flex().flex_wrap().justify_center().gap(6).children(offWall.map(spaceBtn))),
           ),
         )
         .when(siblingTabs.length > 0, (el) =>
@@ -4426,42 +4593,38 @@ function renderEmptyTile(p) {
           ),
         )
         .child(
-          h_flex()
-            .gap(8)
+          div()
             .pt(4)
-            .items_center()
             .child(
-              h_flex()
-                .id(`wall-emp-newspace-${emptyKey}`)
-                .h(28)
-                .px(10)
-                .gap(5)
-                .rounded(7)
-                .bg(withAlpha(t.accent, "22"))
-                .border(1)
-                .border_color(t.accent)
-                .items_center()
-                .cursor_pointer()
-                .text_size(11.5)
-                .font_semibold()
-                .text_color(t.accent)
-                .hover((s) => s.bg(withAlpha(t.accent, "34")))
-                .on_mouse_down("left", stop)
-                .on_click(() =>
-                  attempt(() => {
-                    const beforeSpaces = sp.map((s) => s.id);
-                    setShared(PENDING_TAB_KEY, {
-                      kind: "space",
-                      emptyKey,
-                      leafId,
-                      beforeSpaces,
-                      at: Date.now(),
-                    });
-                    run("space.new", { focus: false });
-                  }),
-                )
-                .child(svg("mods/workspace-chrome/plus.svg").size(11))
-                .child("New space"),
+              renderNewSpaceBar({
+                idPrefix: `wall-emp-${emptyKey}`,
+                draft: newSpaceDraft,
+                placeholder: fallbackNewName,
+                active: Boolean(view?.nameActive),
+                pending: pendingSpawn,
+                t,
+                width: 176,
+                height: 28,
+                submitTip: `Create space "${newSpaceDraft.trim() || fallbackNewName}" in this tile`,
+                onFocus: () => {
+                  if (view?.handle) {
+                    view.handle.focus();
+                    view.nameActive = true;
+                    cx.notify();
+                  }
+                },
+                onClear: () => {
+                  if (view) {
+                    view.newSpaceName = "";
+                    if (view.handle) {
+                      view.handle.focus();
+                      view.nameActive = true;
+                    }
+                    cx.notify();
+                  }
+                },
+                onSubmit: submitNewSpaceFromEmpty,
+              }),
             ),
         ),
     );
@@ -4617,12 +4780,62 @@ function renderPresetsPopup(view, p, cx) {
       );
   });
 
+  const prefs = getPrefs();
+  const isCustom = Boolean(saved?.customTree);
+  const modePill = (id, label, active, density, tip) =>
+    h_flex()
+      .id(id)
+      .flex_1()
+      .h(24)
+      .rounded(6)
+      .items_center()
+      .justify_center()
+      .cursor_pointer()
+      .text_size(12)
+      .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_semibold())
+      .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tip)
+      .on_mouse_down("left", stop)
+      .on_click(() =>
+        attempt(() => {
+          closeOverlay(p.overlay);
+          refreshWallFromPrefs({ density });
+        }),
+      )
+      .child(label);
+
+  const footerBtn = (id, label, onClick, { tip = "", danger = false } = {}) =>
+    h_flex()
+      .id(id)
+      .flex_1()
+      .h(26)
+      .px(8)
+      .rounded(6)
+      .items_center()
+      .justify_center()
+      .cursor_pointer()
+      .text_size(11)
+      .font_medium()
+      .bg("#00000000")
+      .text_color(t.muted)
+      .when(danger, (el) => el.hover((s) => s.bg(withAlpha(t.blocked, "1c")).text_color(t.blocked)))
+      .when(!danger, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tip)
+      .on_mouse_down("left", stop)
+      .on_click(() =>
+        attempt(() => {
+          closeOverlay(p.overlay);
+          onClick();
+        }),
+      )
+      .child(label);
+
   return v_flex()
     .id("space-wall-presets")
     .track_focus(view.handle)
     .w_full()
     .bg(t.popover)
-    .p(10)
+    .p(12)
     .gap(8)
     .on_key_down((e) => {
       if (e.key === "escape") {
@@ -4649,7 +4862,7 @@ function renderPresetsPopup(view, p, cx) {
       h_flex()
         .items_center()
         .justify_between()
-        .pb(5)
+        .pb(4)
         .border_b(1)
         .border_color(t.border)
         .child(
@@ -4657,7 +4870,7 @@ function renderPresetsPopup(view, p, cx) {
             .gap(6)
             .items_center()
             .child(wallIcon("bookmark", 13).text_color(t.accent))
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Wall Presets & Templates")),
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Layout & Presets")),
         )
         .child(
           h_flex()
@@ -4674,68 +4887,344 @@ function renderPresetsPopup(view, p, cx) {
             .child(wallIcon("close", 12)),
         ),
     )
-    // Save current layout row (type a name or click Save for auto-topology name)
+    // 1. Quick Grid Modes (apply-first)
     .child(
       h_flex()
-        .gap(6)
-        .items_center()
-        .child(
-          h_flex()
-            .flex_1()
-            .min_w(0)
-            .h(26)
-            .px(8)
-            .rounded(6)
-            .bg(t.raised)
-            .border(1)
-            .border_color(draft ? t.accent : t.border)
-            .items_center()
-            .child(
-              div()
-                .truncate()
-                .text_size(11)
-                .text_color(draft ? t.foreground : t.dim)
-                .child(draft ? `${draft}▏` : `Type name… (default: ${curTopology})`),
-            ),
-        )
-        .child(
-          h_flex()
-            .id("wall-presets-save")
-            .h(26)
-            .px(10)
-            .rounded(6)
-            .bg(withAlpha(t.accent, "22"))
-            .border(1)
-            .border_color(withAlpha(t.accent, "66"))
-            .items_center()
-            .flex_none()
-            .cursor_pointer()
-            .text_size(11)
-            .font_semibold()
-            .text_color(t.accent)
-            .hover((s) => s.bg(withAlpha(t.accent, "36")))
-            .tooltip(`Save current ${curTopology} wall layout`)
-            .on_mouse_down("left", stop)
-            .on_click(() => attempt(commitSave))
-            .child("Save"),
+        .p(2)
+        .gap(2)
+        .rounded(6)
+        .bg(t.raised)
+        .border(1)
+        .border_color(t.border)
+        .child(modePill("wall-d-auto", "Auto", !isCustom && prefs.density === "auto", "auto", "Show all matching spaces"))
+        .child(modePill("wall-d-4", "2×2", !isCustom && prefs.density === "2x2", "2x2", "4 roomy tiles"))
+        .child(modePill("wall-d-6", "3×2", !isCustom && prefs.density === "3x2", "3x2", "6 tiles max"))
+        .child(modePill("wall-d-focus", "Focus", !isCustom && prefs.density === "focus", "focus", "Hero left tile + side stack")),
+    )
+    // 2. Saved Presets (with calm empty state)
+    .child(
+      v_flex()
+        .gap(4)
+        .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("SAVED PRESETS"))
+        .when(snapRows.length > 0, (el) => el.children(snapRows))
+        .when(snapRows.length === 0, (el) =>
+          el.child(div().px(6).py(4).text_size(11).text_color(t.dim).child("No saved presets yet — save the current wall below.")),
         ),
     )
-    .when(snapRows.length > 0, (el) =>
-      el.child(
-        v_flex()
-          .gap(2)
-          .child(div().px(4).text_size(10).font_semibold().text_color(t.dim).child("SAVED SNAPSHOTS"))
-          .children(snapRows),
-      ),
-    )
+    // 3. Asymmetric Templates
     .child(
       v_flex()
         .gap(2)
-        .pt(snapRows.length > 0 ? 4 : 0)
-        .when(snapRows.length > 0, (el) => el.border_t(1).border_color(t.border))
-        .child(div().px(4).text_size(10).font_semibold().text_color(t.dim).child("ASYMMETRIC TEMPLATES"))
+        .pt(6)
+        .border_t(1)
+        .border_color(t.border)
+        .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("TEMPLATES"))
         .children(templateRows),
+    )
+    // 4. Save current wall (at the bottom so applying is always fastest)
+    .child(
+      v_flex()
+        .gap(4)
+        .pt(6)
+        .border_t(1)
+        .border_color(t.border)
+        .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("SAVE CURRENT"))
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .h(26)
+                .px(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border(1)
+                .border_color(draft ? t.accent : t.border)
+                .items_center()
+                .child(
+                  div()
+                    .truncate()
+                    .text_size(12)
+                    .text_color(draft ? t.foreground : t.dim)
+                    .child(draft ? `${draft}▏` : `${curTopology}`),
+                ),
+            )
+            .child(
+              h_flex()
+                .id("wall-presets-save")
+                .h(26)
+                .px(10)
+                .rounded(6)
+                .bg(withAlpha(t.accent, "20"))
+                .items_center()
+                .flex_none()
+                .cursor_pointer()
+                .text_size(12)
+                .font_semibold()
+                .text_color(t.accent)
+                .hover((s) => s.bg(withAlpha(t.accent, "34")))
+                .tooltip(`Save current ${curTopology} wall layout`)
+                .on_mouse_down("left", stop)
+                .on_click(() => attempt(commitSave))
+                .child("Save"),
+            ),
+        ),
+    )
+    // 5. Layout utilities
+    .child(
+      h_flex()
+        .gap(4)
+        .pt(6)
+        .border_t(1)
+        .border_color(t.border)
+        .child(footerBtn("wall-equalize", "Equalize", () => equalizeWall(), { tip: "Reset all dragged split sizes to even proportions" }))
+        .child(footerBtn("wall-arrange", "Arrange…", () => openArrangeDialog(), { tip: "Open the visual tile-arrangement canvas" }))
+        .child(footerBtn("wall-reset", "Reset wall", () => resetWallSlots(), { tip: "Restore default auto-picked wall tiles", danger: true })),
     );
+}
+
+function renderViewPopup(p) {
+  const t = theme();
+  const prefs = getPrefs();
+  const sp = spaces();
+  const showMergeToggle = hasMergeableSpaces(sp);
+  const themeList = themes();
+  const curBg = (t.background || "").toLowerCase();
+  const curAccent = (t.accent || "").toLowerCase();
+
+  const toggleRow = (id, label, subtitle, active, onClick, leading = null) =>
+    h_flex()
+      .id(id)
+      .w_full()
+      .px(8)
+      .py(6)
+      .gap(8)
+      .rounded(6)
+      .items_center()
+      .cursor_pointer()
+      .bg(active ? t.selected : "#00000000")
+      .hover((s) => s.bg(active ? t.selected : t.hover))
+      .on_mouse_down("left", stop)
+      .on_click(() => attempt(onClick))
+      .when(Boolean(leading), (el) => el.child(leading))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(1)
+          .child(div().text_size(12).font_medium().text_color(t.foreground).child(label))
+          .when(Boolean(subtitle), (el) => el.child(div().text_size(11).text_color(t.muted).child(subtitle))),
+      )
+      .child(
+        div()
+          .px(6)
+          .py(2)
+          .rounded(6)
+          .text_size(11)
+          .font_semibold()
+          .bg(active ? withAlpha(t.accent, "20") : t.raised)
+          .text_color(active ? t.accent : t.muted)
+          .child(active ? "On" : "Off"),
+      );
+
+  const loungeSeg = (id, label, value) =>
+    h_flex()
+      .id(id)
+      .flex_1()
+      .h(22)
+      .rounded(6)
+      .items_center()
+      .justify_center()
+      .cursor_pointer()
+      .text_size(11)
+      .when(prefs.loungeMode === value, (el) => el.bg(t.selected).text_color(t.foreground).font_semibold())
+      .when(prefs.loungeMode !== value, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_mouse_down("left", stop)
+      .on_click(() => attempt(() => refreshWallFromPrefs({ cats: true, loungeMode: value })))
+      .child(label);
+
+  return v_flex()
+    .id("space-wall-view-menu")
+    .w_full()
+    .bg(t.popover)
+    .p(12)
+    .gap(8)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .pb(4)
+        .border_b(1)
+        .border_color(t.border)
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("View & Appearance"))
+        .child(
+          h_flex()
+            .id("wall-view-close")
+            .size(22)
+            .rounded(6)
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop)
+            .on_click(() => closeOverlay(p.overlay))
+            .child(wallIcon("close", 12)),
+        ),
+    )
+    // 1. Terminal font size
+    .child(
+      h_flex()
+        .px(4)
+        .items_center()
+        .justify_between()
+        .child(div().text_size(12).font_medium().text_color(t.foreground).child("Terminal font"))
+        .child(
+          h_flex()
+            .p(2)
+            .gap(4)
+            .rounded(6)
+            .bg(t.raised)
+            .border(1)
+            .border_color(t.border)
+            .items_center()
+            .child(
+              h_flex()
+                .id("wall-font-down")
+                .h(22)
+                .px(8)
+                .rounded(6)
+                .items_center()
+                .cursor_pointer()
+                .text_size(12)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Smaller terminal font")
+                .on_mouse_down("left", stop)
+                .on_click(() => attempt(() => refreshWallFromPrefs({ fontSize: Math.max(MIN_FONT_SIZE, prefs.fontSize - 1) })))
+                .child("A−"),
+            )
+            .child(div().px(4).text_size(11).font_medium().text_color(t.foreground).child(`${prefs.fontSize} pt`))
+            .child(
+              h_flex()
+                .id("wall-font-up")
+                .h(22)
+                .px(8)
+                .rounded(6)
+                .items_center()
+                .cursor_pointer()
+                .text_size(12)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Larger terminal font")
+                .on_mouse_down("left", stop)
+                .on_click(() => attempt(() => refreshWallFromPrefs({ fontSize: Math.min(MAX_FONT_SIZE, prefs.fontSize + 1) })))
+                .child("A+"),
+            ),
+        ),
+    )
+    // 2. Cross-machine Merge toggle (when applicable)
+    .when(showMergeToggle, (el) =>
+      el.child(
+        toggleRow(
+          "wall-merge-toggle",
+          "Merge same-name spaces",
+          "Combine matching spaces across peered machines",
+          prefs.merge,
+          () => refreshWallFromPrefs({ merge: !prefs.merge }),
+        ),
+      ),
+    )
+    // 3. Pixel Cats + Cat Lounge mode
+    .child(
+      v_flex()
+        .gap(6)
+        .pt(6)
+        .border_t(1)
+        .border_color(t.border)
+        .child(
+          toggleRow(
+            "wall-cats-toggle",
+            "Pixel Cats",
+            "Header companions & Cat Lounge dock",
+            prefs.cats,
+            () => refreshWallFromPrefs({ cats: !prefs.cats }),
+            image(catSpritePath("mochi", "done")).w(18).h(18).flex_none(),
+          ),
+        )
+        .when(prefs.cats, (el) =>
+          el.child(
+            h_flex()
+              .px(4)
+              .gap(8)
+              .items_center()
+              .child(div().text_size(11).text_color(t.muted).child("Cat Lounge"))
+              .child(
+                h_flex()
+                  .flex_1()
+                  .p(2)
+                  .gap(2)
+                  .rounded(6)
+                  .bg(t.raised)
+                  .border(1)
+                  .border_color(t.border)
+                  .child(loungeSeg("wall-view-lounge-attn", "Attention", "attention"))
+                  .child(loungeSeg("wall-view-lounge-all", "All", "all"))
+                  .child(loungeSeg("wall-view-lounge-off", "Off", "off")),
+              ),
+          ),
+        ),
+    )
+    // 4. Themes
+    .when(themeList.length > 0, (el) => {
+      const themeChips = themeList.slice(0, 10).map((th) => {
+        const bgHex = th.colors?.background || (th.light ? "#f5f5f5" : "#1e2024");
+        const accHex = th.colors?.accent || t.accent;
+        const isActive =
+          bgHex.toLowerCase() === curBg &&
+          (!th.colors?.accent || th.colors.accent.toLowerCase() === curAccent);
+        return h_flex()
+          .id(`wall-theme-${th.name}`)
+          .h(24)
+          .px(8)
+          .gap(4)
+          .rounded(6)
+          .items_center()
+          .flex_none()
+          .cursor_pointer()
+          .text_size(11)
+          .when(isActive, (b) => b.bg(t.selected).text_color(t.foreground).font_semibold())
+          .when(!isActive, (b) => b.bg("#00000000").text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip(`Switch Herdr theme to ${th.name} (${th.light ? "light" : "dark"})`)
+          .on_mouse_down("left", stop)
+          .on_click(() => attempt(() => run("app.theme", { name: th.name })))
+          .child(
+            h_flex()
+              .size(12)
+              .rounded(99)
+              .bg(bgHex)
+              .border(1)
+              .border_color(t.border)
+              .items_center()
+              .justify_center()
+              .flex_none()
+              .child(div().size(5).rounded(99).bg(accHex)),
+          )
+          .child(th.name);
+      });
+      return el.child(
+        v_flex()
+          .gap(4)
+          .pt(6)
+          .border_t(1)
+          .border_color(t.border)
+          .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("THEME"))
+          .child(h_flex().flex_wrap().gap(4).children(themeChips)),
+      );
+    });
 }
 
 export default class SpaceWall extends View {
@@ -4771,9 +5260,27 @@ export default class SpaceWall extends View {
       return;
     }
     if (p.presets) {
+      if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
       this.draftName = "";
       this.handle = cx.focus_handle();
       this.handle.focus();
+      return;
+    }
+    if (p.viewMenu) {
+      if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
+      return;
+    }
+    if (p.picker) {
+      this.newSpaceName = "";
+      this.nameActive = true;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
+    if (p.emptyTile) {
+      this.newSpaceName = "";
+      this.nameActive = false;
+      this.handle = cx.focus_handle();
       return;
     }
     if (p.newTab) {
@@ -4790,8 +5297,8 @@ export default class SpaceWall extends View {
     if (p.nav) {
       cx.spawn(async () => {
         for (;;) {
-          const command = COMMANDS[await nextCommand()];
-          if (command) attempt(command);
+          const rawCmd = await nextCommand();
+          if (rawCmd) attempt(() => dispatchWallCommand(rawCmd));
         }
       });
     }
@@ -4807,7 +5314,7 @@ export default class SpaceWall extends View {
       });
       return;
     }
-    if (p.nav || p.picker || p.button || p.splitMenu || p.emptyTile || p.seamMerge) return;
+    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu) return;
     cx.spawn(async () => {
       attempt(() => toggle("spaces"));
       if (p.overlay) closeOverlay(p.overlay);
@@ -4852,13 +5359,13 @@ export default class SpaceWall extends View {
     if (p.card) return renderCardHeader(this, p, cx);
     if (p.seam) return renderSeamBar(this, p, cx);
     if (p.outerEdge) return renderOuterEdge(this, p, cx);
-    if (p.emptyTile) return renderEmptyTile(p);
+    if (p.emptyTile) return renderEmptyTile(this, p, cx);
     if (p.seamMerge) return renderSeamMergeMenu(p);
     if (p.presets) return renderPresetsPopup(this, p, cx);
+    if (p.viewMenu) return renderViewPopup(p);
     if (p.lounge) return renderCatLounge();
-    if (p.picker) return renderSpacePicker(p);
+    if (p.picker) return renderSpacePicker(this, p, cx);
     if (p.newTab) return renderNewTabMenu(this, p);
-    if (p.splitMenu) return renderSplitMenu(p);
     if (p.arrange) return renderArrangeDialog(this, p, cx);
     if (p.button) return renderLauncherButton();
     return div();

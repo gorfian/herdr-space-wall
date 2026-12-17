@@ -8,10 +8,12 @@ import {
   buildSpaceSlots,
   buildSplitTreeFromSlots,
   buildTemplateWall,
+  buildTreeFromLayoutSpec,
   catStateFor,
   clampFontSize,
   columnsFor,
   computeTreeRects,
+  contrastTextOn,
   createWallSnapshot,
   cycleAttention,
   densityMaxTiles,
@@ -32,18 +34,24 @@ import {
   insertLeafAtSeam,
   insertLeafInTree,
   isDarkHex,
+  isPendingSpawnLive,
   labelTab,
   listTreeLeaves,
   machineColorHex,
   machineLabel,
   makeEmptySlot,
+  makeSpawnedSpaceSlot,
   maxJsonDepth,
   mergeSeamBranch,
   moveLeafInTree,
   moveSlot,
+  nextAttentionTarget,
   normalizeDensity,
+  parseWallCommand,
   pickOuterPlusHostSeams,
   pickSpaceTerminals,
+  pickThemeName,
+  pillBudgetForWidth,
   promoteToHero,
   reconcileSlots,
   reconcileSplitTree,
@@ -52,9 +60,11 @@ import {
   replaceLeafSlotKey,
   resizeTreePair,
   resolveSnapshotToLive,
+  resolveSpaceSpecList,
   rowSizes,
   slotOwnsSpace,
   splitTreeDepth,
+  suggestUniqueSpaceName,
   swapRunSiblings,
   switchCardTerminal,
   syncTreeWeights,
@@ -852,4 +862,272 @@ test("wall templates, topology labels, and saved snapshots round-trip cleanly on
   assert.equal(restoredSparse.slots[0].key, "name:alpha");
   assert.equal(restoredSparse.slots[1].empty, true);
   assert.equal(restoredSparse.slots[2].empty, true);
+});
+
+test("parseWallCommand and buildTreeFromLayoutSpec parse CLI/agent wall specs cleanly", () => {
+  assert.deepEqual(parseWallCommand("toggle"), { name: "toggle", arg: "" });
+  assert.deepEqual(parseWallCommand("set:2x2:A,B,C,D"), {
+    name: "set",
+    layoutSpec: "2x2",
+    itemSpecs: ["A", "B", "C", "D"],
+  });
+  assert.deepEqual(parseWallCommand("set:2x2|1x1:Trail%20API,ops,docs,web,empty"), {
+    name: "set",
+    layoutSpec: "2x2|1x1",
+    itemSpecs: ["Trail API", "ops", "docs", "web", "empty"],
+  });
+  assert.deepEqual(parseWallCommand("set:A,B,C,D"), {
+    name: "set",
+    layoutSpec: "auto",
+    itemSpecs: ["A", "B", "C", "D"],
+  });
+  assert.deepEqual(parseWallCommand("set:2x2|2x1"), {
+    name: "set",
+    layoutSpec: "2x2|2x1",
+    itemSpecs: [],
+  });
+  assert.deepEqual(parseWallCommand("save:Morning%20Grid"), { name: "save", arg: "Morning Grid" });
+  assert.deepEqual(parseWallCommand("theme:dark"), { name: "theme", arg: "dark" });
+
+  // Build arbitrary CxR and composed column expressions within MAX_SPLIT_DEPTH
+  const mkSlots = (n) => Array.from({ length: n }, (_, i) => ({ key: `k${i}`, spaceId: `s${i}`, terminal: `t${i}` }));
+  const g22 = buildTreeFromLayoutSpec("2x2", mkSlots(4));
+  assert.equal(g22.ok, true);
+  assert.equal(listTreeLeaves(g22.splitTree).length, 4);
+  assert.equal(describeTreeTopology(g22.splitTree), "2×2");
+
+  const g2221 = buildTreeFromLayoutSpec("2x2|2x1", mkSlots(6));
+  assert.equal(g2221.ok, true);
+  assert.equal(listTreeLeaves(g2221.splitTree).length, 6);
+  assert.ok(splitTreeDepth(g2221.splitTree) <= MAX_SPLIT_DEPTH);
+
+  // Pads cleanly with empty tiles if fewer spaces provided than layout requires
+  const gPad = buildTreeFromLayoutSpec("2x2|1x1", mkSlots(3));
+  assert.equal(gPad.ok, true);
+  assert.equal(gPad.slots.length, 5);
+  assert.equal(gPad.slots[3].empty, true);
+  assert.equal(gPad.slots[4].empty, true);
+
+  // Rejects > 12 tiles cleanly
+  const tooBig = buildTreeFromLayoutSpec("4x4", mkSlots(4));
+  assert.equal(tooBig.ok, false);
+  assert.equal(tooBig.reason, "limit");
+});
+
+test("resolveSpaceSpecList resolves spaces, machines, tabs, side-by-side agents, and empty slots", () => {
+  const spaces = [
+    {
+      id: "sp-ops-l",
+      name: "ops",
+      machine: "",
+      tabs: [{ id: "tb1", index: 1, name: "1", active: true }],
+    },
+    {
+      id: "sp-ops-r",
+      name: "ops",
+      machine: "box2",
+      tabs: [{ id: "tb2", index: 1, name: "1", active: true }],
+    },
+    {
+      id: "sp-suite",
+      name: "Suite",
+      machine: "",
+      tabs: [
+        { id: "tb3", index: 1, name: "1", active: true },
+        { id: "tb4", index: 2, name: "2", active: false },
+      ],
+    },
+  ];
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "box2/t2" },
+    { pane: "p3", tab: "tb3", terminal: "t3" },
+    { pane: "p4", tab: "tb4", terminal: "t4" },
+  ];
+  const labels = new Map([
+    ["t1", { name: "Gale", info: "" }],
+    ["t3", { name: "Graham", info: "" }],
+    ["t4", { name: "Cleo", info: "" }],
+  ]);
+
+  const res = resolveSpaceSpecList(
+    ["Suite/Graham", "Suite/Cleo", "ops@box2", "empty", "missing-space"],
+    spaces,
+    panes,
+    [],
+    labels,
+    { mergeByName: true },
+  );
+  assert.equal(res.slots.length, 5);
+  assert.equal(res.slots[0].terminal, "t3");
+  assert.equal(res.slots[1].terminal, "t4");
+  assert.equal(res.slots[1].perTerminal, true);
+  assert.equal(res.slots[2].terminal, "box2/t2");
+  assert.equal(res.slots[3].empty, true);
+  assert.equal(res.slots[4].empty, true);
+  assert.deepEqual(res.unmatched, ["missing-space"]);
+
+  // Bare callsign fallback works too
+  const byCallsign = resolveSpaceSpecList(["Cleo"], spaces, panes, [], labels, { mergeByName: true });
+  assert.equal(byCallsign.slots[0].terminal, "t4");
+  assert.deepEqual(byCallsign.unmatched, []);
+});
+
+test("pickThemeName and contrastTextOn support light, dark, and custom Herdr themes", () => {
+  const catalog = [
+    { name: "paper", light: true, colors: { background: "#f7f7f5", accent: "#2563eb" } },
+    { name: "graphite", light: false, colors: { background: "#1b1d22", accent: "#3b82f6" } },
+    { name: "ink", light: false, colors: { background: "#101218", accent: "#818cf8" } },
+    { name: "atom-one-dark", light: false, colors: { background: "#282c34", accent: "#61afef" } },
+  ];
+  assert.equal(pickThemeName(catalog, "#f7f7f5", "toggle"), "graphite");
+  assert.equal(pickThemeName(catalog, "#1b1d22", "toggle"), "paper");
+  assert.equal(pickThemeName(catalog, "#1b1d22", "light"), "paper");
+  assert.equal(pickThemeName(catalog, "#f7f7f5", "dark"), "graphite");
+  assert.equal(pickThemeName(catalog, "#f7f7f5", "atom-one"), "atom-one-dark");
+  assert.equal(pickThemeName(catalog, "#f7f7f5", "nonexistent"), null);
+  assert.equal(contrastTextOn("#2563eb"), "#ffffff");
+  assert.equal(contrastTextOn("#f5e070"), "#111111");
+});
+
+test("makeSpawnedSpaceSlot isolates a newly spawned space when its auto-name collides with an on-wall space", () => {
+  const sp1 = { id: "sp-ops-1", name: "ops", tabs: [{ id: "tb1", index: 1, name: "1", active: true }] };
+  const sp2 = { id: "sp-ops-2", name: "ops", tabs: [{ id: "tb2", index: 1, name: "1", active: true }] };
+  const sp3 = { id: "sp-labs", name: "labs", tabs: [{ id: "tb3", index: 1, name: "1", active: true }] };
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "t2" },
+    { pane: "p3", tab: "tb3", terminal: "t3" },
+  ];
+  const existingSlots = [
+    { key: "name:ops", name: "ops", spaceId: "sp-ops-1", spaceIds: ["sp-ops-1"], terminal: "t1" },
+    makeEmptySlot([{ key: "name:ops" }]),
+  ];
+
+  // Colliding auto-name ("ops") gets its own isolated tile instead of merging into and collapsing the blank tile!
+  const collided = makeSpawnedSpaceSlot(sp2, "t2", existingSlots, [sp1, sp2], { mergeByName: true });
+  assert.equal(collided.key, "space:sp-ops-2");
+  assert.equal(collided.isolated, true);
+  assert.deepEqual(collided.spaceIds, ["sp-ops-2"]);
+
+  // Reconciling keeps BOTH tiles distinct and excludes sp-ops-2 from the pre-existing name:ops merged group
+  const rec = reconcileSlots([existingSlots[0], collided], [sp1, sp2], panes, [], { mergeByName: true });
+  assert.equal(rec.length, 2);
+  assert.deepEqual(rec[0].spaceIds, ["sp-ops-1"]);
+  assert.equal(rec[0].terminal, "t1");
+  assert.equal(rec[1].key, "space:sp-ops-2");
+  assert.equal(rec[1].isolated, true);
+  assert.equal(rec[1].terminal, "t2");
+
+  // Renaming the isolated space updates its tile label live
+  const sp2Renamed = { ...sp2, name: "sandbox" };
+  const recRenamed = reconcileSlots(rec, [sp1, sp2Renamed], panes, [], { mergeByName: true });
+  assert.equal(recRenamed[1].name, "sandbox");
+
+  // Non-colliding new space ("labs") still produces a normal merged-group slot
+  const unique = makeSpawnedSpaceSlot(sp3, "t3", existingSlots, [sp1, sp3], { mergeByName: true });
+  assert.equal(unique.key, "name:labs");
+  assert.equal(Boolean(unique.isolated), false);
+});
+
+test("suggestUniqueSpaceName produces readable case-insensitively unique defaults across machines", () => {
+  const spaces = [
+    { id: "s1", name: "Ops", machine: "" },
+    { id: "s2", name: "ops 2", machine: "box2" },
+    { id: "s3", name: "space", machine: "" },
+  ];
+  assert.equal(suggestUniqueSpaceName(spaces, "D:\\work\\ops\\"), "ops 3");
+  assert.equal(suggestUniqueSpaceName(spaces, "/home/dev/sandbox"), "sandbox");
+  assert.equal(suggestUniqueSpaceName(spaces, "C:\\"), "space 2");
+  assert.equal(suggestUniqueSpaceName(spaces, ""), "space 2");
+  assert.equal(suggestUniqueSpaceName([], "/work/demo"), "demo");
+});
+
+test("isPendingSpawnLive and findSpawnedTerminal match expectedName and expectedMachine cleanly", () => {
+  const now = 10_000;
+  const pending = {
+    kind: "space",
+    emptyKey: "empty:1",
+    expectedName: "Sandbox",
+    expectedMachine: "",
+    beforeSpaces: ["s1"],
+    at: now - 500,
+  };
+  assert.equal(isPendingSpawnLive(pending, now), true);
+  assert.equal(isPendingSpawnLive(pending, now + 20_000), false);
+  assert.equal(isPendingSpawnLive(null, now), false);
+
+  const spaces = [
+    { id: "s1", name: "Ops", machine: "", tabs: [{ id: "tb1", index: 1 }] },
+    { id: "s2", name: "RemoteOther", machine: "box2", tabs: [{ id: "tb2", index: 1 }] },
+    { id: "s3", name: "FirstClick", machine: "", tabs: [{ id: "tb3", index: 1 }] },
+    { id: "s4", name: "sandbox", machine: "", tabs: [{ id: "tb4", index: 1 }] },
+  ];
+  const panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "box2/t2" },
+    { pane: "p3", tab: "tb3", terminal: "t3" },
+    { pane: "p4", tab: "tb4", terminal: "t4" },
+  ];
+  const match = findSpawnedTerminal(pending, spaces, panes, [], now);
+  assert.equal(match?.space?.id, "s4");
+  assert.equal(match?.terminal, "t4");
+
+  // Remote peer space with same name is ignored when expectedMachine is local ""
+  const remoteOnly = findSpawnedTerminal(
+    pending,
+    [
+      { id: "s1", name: "Ops", machine: "", tabs: [{ id: "tb1", index: 1 }] },
+      { id: "s5", name: "Sandbox", machine: "box2", tabs: [{ id: "tb5", index: 1 }] },
+    ],
+    [
+      { pane: "p1", tab: "tb1", terminal: "t1" },
+      { pane: "p5", tab: "tb5", terminal: "box2/t5" },
+    ],
+    [],
+    now,
+  );
+  assert.equal(remoteOnly, null);
+});
+
+test("maximize and restore preserves dragged split weights and leaf IDs cleanly", () => {
+  const slots = [
+    { key: "name:alpha", name: "alpha", spaceId: "s1", spaceIds: ["s1"], terminal: "t1" },
+    { key: "name:beta", name: "beta", spaceId: "s2", spaceIds: ["s2"], terminal: "t2" },
+  ];
+  const base = buildSplitTreeFromSlots(slots, { density: "auto" });
+  const draggedRes = resizeTreePair(base, base.id, 0, 200);
+  assert.equal(draggedRes.ok, true);
+  const dragged = draggedRes.tree;
+  const wBefore = dragged.children.map((c) => c.weight);
+  const idsBefore = dragged.children.map((c) => c.id);
+  assert.ok(wBefore[0] > wBefore[1]);
+
+  // Simulate maximize -> restore without equalizing
+  const maxKey = toggleMaximizeKey(null, "name:alpha");
+  assert.equal(maxKey, "name:alpha");
+  const restoredMax = toggleMaximizeKey(maxKey, "name:alpha");
+  assert.equal(restoredMax, null);
+  const reconciled = reconcileSplitTree(dragged, slots, { density: "auto" });
+  assert.deepEqual(reconciled.children.map((c) => c.weight), wBefore);
+  assert.deepEqual(reconciled.children.map((c) => c.id), idsBefore);
+});
+
+test("nextAttentionTarget prioritizes blocked over done and pillBudgetForWidth scales with width", () => {
+  const agents = [
+    { address: "t1", status: "working" },
+    { address: "t2", status: "done" },
+    { address: "t3", status: "blocked" },
+    { address: "t4", status: "blocked" },
+  ];
+  assert.equal(nextAttentionTarget(agents, "t1")?.address, "t3");
+  assert.equal(nextAttentionTarget(agents, "t3")?.address, "t4");
+  assert.equal(nextAttentionTarget(agents, "t4")?.address, "t3");
+  assert.equal(nextAttentionTarget(agents.slice(0, 2), "t1")?.address, "t2");
+  assert.equal(nextAttentionTarget([{ address: "t1", status: "working" }], "t1"), null);
+
+  assert.equal(pillBudgetForWidth(360), 1);
+  assert.ok(pillBudgetForWidth(790) >= 4 && pillBudgetForWidth(790) <= 6);
+  assert.ok(pillBudgetForWidth(1400) > pillBudgetForWidth(790));
+  assert.ok(pillBudgetForWidth(790, { merged: true }) <= pillBudgetForWidth(790, { merged: false }));
 });

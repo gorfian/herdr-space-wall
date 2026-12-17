@@ -75,17 +75,38 @@ Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the e
 
 ## Using the wall
 
-- **Saved Wall Presets & Asymmetric Templates:** Click **Presets** in the toolbar (or run **Space Wall: Saved Presets & Templates**) to save your current custom split layout and proportions by name, see live proportional wireframe thumbnails of every saved snapshot, recall any snapshot in 1 click (re-binding open spaces gracefully and filling missing slots with empty placeholders so your exact geometry stays intact), or jump straight into built-in asymmetric templates (`2×2 | 1×1`, `1×1 | 2×2`, `Hero / 3`, `3 Columns`).
-- **Direct tile-header drag-and-drop:** Grab any tile's 6-dot drag grip (or open header bar) and drop over any other tile — drop in the center to **swap** the two tiles in place, or near any of the 4 edges (**Left / Top / Bottom / Right**) to **re-dock** directly without opening `Arrange`.
-- **Direct seam controls (split, resize, swap & merge in place):** Every gutter between tiles is a live `18 px` seam bar — drag anywhere on it to resize smoothly (3rd siblings stay still; 1 Undo step per drag), double-click to snap 50/50, or use the centered **`+`** (insert an empty tile right here), **`↔` / `↕`** (swap the two neighbors), and **`−`** (merge across the seam, preserving nested sub-splits) buttons. To expand the outer grid, click the rounded **`|+`** (append column on right) or **`‾/+`** (append row on bottom) pills tucked into the edge-reaching central seams (with slim fallback rails on 1-tile or single-row/column layouts).
-- **Inline empty tiles (layout first, pick second):** Clicking any **`+`**, **`|+`**, or **`‾/+`** inserts a live placeholder tile immediately so you can drag seams or sub-split (`+ →` / `+ ↓`, e.g. `2×2` → `2×2|1×1` → `2×2|2×1`) before choosing what goes in it — pick an off-wall space, show another tab from an on-wall space side-by-side, spawn **`+ New space`**, or hit **`Cancel`** to restore the donor tile's exact size.
-- **Visual Arrange canvas & Undo/Redo:** Click **Arrange** in the toolbar (or run **Space Wall: Arrange Tiles**) to dock/move tiles onto any edge of another tile, click **=** to equalize split sizes while keeping custom topology, and use **↩** / **↪** to undo or redo up to 30 layout changes.
-- Click **+** at the end of a tile's tab strip (or run **Space Wall: New Tab in Focused Tile**) to open a new Terminal or installed agent in that tile's live working directory, with `1`–`9` shortcuts and per-machine pills on merged tiles. The tile switches to the new tab automatically.
-- Manage tabs right inside each tile: double-click any tab pill to rename it, right-click for Herdr's native tab menu, or click **×** on the active tab pill to close it (the tile heals to the next live tab automatically). Use **+ New space** in the Space Picker to create and load a new space without leaving the wall.
-- Click **needs you** or **done** to cycle through agents. Click a space name to change or swap the tile. **Agents** prioritizes spaces with agents and falls back to terminals when there are none; **All** also includes shell-only spaces.
-- **Merge** unifies matching space names across peered machines into one tile with color-coded machine groups. The switch appears automatically when names overlap.
-- Each tile header keeps clean vector controls: **★** promotes a Focus tile, **Maximize / Restore** expands a tile inside the wall, **Expand** jumps back to that pane in normal Herdr view, and **×** merges/closes the tile. **Cats** hides or shows the companions and Cat Lounge.
-- Search **Space Wall** in the palette for commands including **Arrange Tiles**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically and delegate to pane navigation outside the wall (none are bound by default).
+- **Streamlined toolbar (`Layout ▾` & `View ▾`):** One calm top bar with **Agent spaces / All**, **`Layout ▾`** (apply-first grid modes `Auto / 2×2 / 3×2 / Focus`, saved presets with proportional wireframe thumbnails, asymmetric templates `2×2 | 1×1`, `1×1 | 2×2`, `Hero / 3`, `3 Columns`, `Save current…`, `Equalize`, `Arrange…`, and `Reset wall`), **`View ▾`** (terminal font `A− / A+`, cross-machine `Merge`, `Pixel Cats` + `Cat Lounge` mode `All / Attention / Off`, and live **Light / Dark / Custom** theme swatches), contextual `↩` / `↪` Undo/Redo, **`+ N off-wall`**, and ghost **`Exit`**. Space Wall also remembers your tile arrangement across `Exit` and re-entry (`Reset wall` restores auto-picked defaults).
+- **Direct tile-header drag-and-drop & double-click maximize:** Grab any tile's 6-dot drag grip (or open header bar) and drop over another tile — center to **swap**, or any of the 4 edges (**Left / Top / Bottom / Right**) to **re-dock** directly. Double-click open header space (or click Maximize) to solo a tile and restore your exact dragged split proportions without losing weights.
+- **Whisper-quiet seam controls (split, resize, swap & merge in place):** Every gutter between tiles is a live `18 px` seam bar with subtle borderless ghost icons at rest that elevate into crisp pills on hover — drag anywhere on it to resize smoothly (3rd siblings stay still; 1 Undo step per drag), double-click to snap 50/50, or click **`+`** (insert an empty tile), **`↔` / `↕`** (swap neighbors), and **`−`** (merge across the seam). Click the rounded **`|+`** or **`‾/+`** edge pills to append a new column or row.
+- **Inline empty tiles & named new spaces:** Clicking any **`+`**, **`|+`**, or **`‾/+`** inserts a live placeholder tile immediately so you can resize or sub-split (`+ →` / `+ ↓`) before choosing what goes in it — pick any off-wall space (scrollable, uncapped), show another tab side-by-side, type a custom name (or press `Enter` for the unique suggested default) next to **`+ New space`**, or hit **`Cancel`** to restore the donor tile's exact size.
+- **Calmer, never-clipping tile headers & safe agent tabs:** Each tile calculates its tab pill budget from its actual pixel width with `+N` overflow, keeping the **`+`** new-tab button and right-side actions (`Maximize`, `Focus pane & exit`, and calm `−` `Remove from wall`) pinned so they never clip. Double-click any tab pill to rename it or right-click for Herdr's native tab menu; running agent pills omit the inline `×` so a stray click never kills a live agent (close agents safely via right-click; bare shell tabs keep 1-click `×`).
+- **Quiet Cat Lounge & attention cycling:** Borderless agent chips sorted attention-first (`blocked` → `done` → `working` → `idle`) so everyone is visible at a glance, with an inline **All / Attention** toggle. Click **needs you** / **done** or run **Space Wall: Jump to Next Agent Needing Attention** (`space-wall.next_attention`) to cycle urgent agents across tiles.
+- **Cross-machine Merge:** Unifies matching space names across peered machines into one tile with clean colored machine dots + labels (no nested boxes). Appears in `View ▾` automatically when space names overlap.
+- Search **Space Wall** in the command palette for **Toggle** (`Ctrl+Shift+A`), **Jump to Next Agent Needing Attention**, **New Tab in Focused Tile**, **Arrange Tiles**, **Saved Presets & Templates**, **Toggle Light / Dark Theme**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically (none are bound by default).
+
+## Drive Space Wall from an agent or CLI
+
+Any coding agent or script can open and reshape Space Wall directly through `herdr-app do` (even while the wall is closed, 1-step undoable):
+
+```sh
+# Open a 2x2 grid with four specific spaces in order
+herdr-app do "space-wall.set:2x2:Compass,Trail%20API,Field%20Notes,Waypoints"
+
+# Asymmetric layout with two agents from the same space side-by-side + an empty tile
+herdr-app do "space-wall.set:2x2|1x1:Waypoints/Scout,Waypoints/Orion,Compass,Trail%20API,empty"
+
+# Shorthand auto-grid, machine filter (@machine), or bare callsign targeting
+herdr-app do "space-wall.set:Compass,Trail%20API,Field%20Notes"
+herdr-app do "space-wall.set:focus:Compass/Nova,api@box2,Waypoints"
+
+# Save/recall named presets, focus an agent, or switch light/dark/custom themes
+herdr-app do "space-wall.save:Morning"
+herdr-app do "space-wall.preset:Morning"
+herdr-app do "space-wall.focus:Ember"
+herdr-app do "space-wall.theme:toggle"       # or paper, graphite, ink, moss, or a custom theme name
+```
+
+Supported layout specs: `auto`, `focus`, any `CxR` grid (`2x2`, `3x2`, `1x3`, `2x1`, … up to 12 tiles), composed column layouts (`2x2|1x1`, `2x2|2x1`, `1x1|2x2`, `hero/3`, `3cols`), or any saved preset name. Space names are case-insensitive (URL-encode spaces as `%20`); use `empty` or `_` for an inline empty placeholder tile.
 
 ## Upgrade or remove
 
@@ -99,6 +120,6 @@ Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the e
 
 Run `node --test mods/space-wall/grid.test.mjs` with Node 18+ and `herdr-app check mods/space-wall`. Node is only for tests.
 
-Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, seam controls, saved presets, drag-and-drop docking, in-tile tabs, 12 vector UI icons and 24 original pixel-art cat sprites), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review and cross-platform Linux verification), and **Odin, Quincy, Colette & Olaf** (in-place seam UX, donor-weight restoration and edge-case design review).
+Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, seam controls, saved presets, drag-and-drop docking, in-tile tabs, CLI orchestration, 12 vector UI icons and 24 original pixel-art cat sprites), **Conrad** (live Windows usability audit, visual design system and UX refinement), **Odin** (codebase simplification, concurrency/restore correctness audits, seam UX and independent release verification), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review and cross-platform Linux verification), **Ferry** (Apple Silicon macOS field verification), and **Quincy, Colette & Olaf** (in-place seam UX, donor-weight restoration and edge-case design review).
 
 The layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods). See the [MIT license](LICENSE).

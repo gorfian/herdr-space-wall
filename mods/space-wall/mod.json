@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.5.0",
+  "version": "1.7.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -8,8 +8,15 @@
       "title": "Space Wall: Toggle (Mission Control)",
       "command": "space-wall.toggle",
       "group": "Layout",
-      "words": "tile spaces grid wall mission control",
-      "about": "Toggle the full-window multi-space grid on or off (restores your exact layout and font size)"
+      "words": "tile spaces grid wall mission control shortcut ctrl shift a",
+      "about": "Toggle Space Wall on or off (Ctrl+Shift+A) — remembers your arrangement and restores your layout on exit"
+    },
+    {
+      "title": "Space Wall: Jump to Next Agent Needing Attention",
+      "command": "space-wall.next_attention",
+      "group": "Layout",
+      "words": "next attention blocked done needs you cycle jump agent space wall",
+      "about": "Cycle focus through blocked agents first, then done agents, across all tiles"
     },
     {
       "title": "Space Wall: New Tab in Focused Tile",
@@ -31,6 +38,13 @@
       "group": "Layout",
       "words": "preset snapshot save layout template 2x2 focus space wall",
       "about": "Save the current Space Wall layout or recall a saved preset or asymmetric template"
+    },
+    {
+      "title": "Space Wall: Toggle Light / Dark Theme",
+      "command": "space-wall.theme_toggle",
+      "group": "Layout",
+      "words": "theme light dark paper graphite appearance custom space wall",
+      "about": "Flip Herdr between light (paper) and dark (graphite) themes"
     },
     {
       "title": "Space Wall: Split Focused Tile Right",
