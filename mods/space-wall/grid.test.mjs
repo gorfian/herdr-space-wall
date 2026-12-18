@@ -19,6 +19,7 @@ import {
   cycleAttention,
   densityMaxTiles,
   describeTreeTopology,
+  distributeMachinePillBudgets,
   equalizeSplitTree,
   extractNodeWeights,
   findLeafBySlotKey,
@@ -1322,4 +1323,16 @@ test("companion packs, per-agent avatar overrides, and local avatar path sanitiz
   ]);
   assert.deepEqual(labels.get("t1"), { name: "Nova", info: "", avatar: "fox" });
   assert.deepEqual(labels.get("t2"), { name: "Ember", info: "" });
+});
+
+test("distributeMachinePillBudgets water-fills unused slots across merged machines cleanly", () => {
+  // Smaller machine (remote=3) takes 3, leaving 5 for larger machine (local=6) out of budget 8
+  assert.deepEqual(distributeMachinePillBudgets([6, 3], 8, 0), [5, 3]);
+  assert.deepEqual(distributeMachinePillBudgets([6, 1], 6, 0), [5, 1]);
+  // Active machine wins odd tie-break
+  assert.deepEqual(distributeMachinePillBudgets([6, 6], 5, 1), [2, 3]);
+  assert.deepEqual(distributeMachinePillBudgets([6, 6], 5, 0), [3, 2]);
+  // Tight budget still guarantees at least 1 per non-empty machine
+  assert.deepEqual(distributeMachinePillBudgets([6, 3], 2, 0), [1, 1]);
+  assert.deepEqual(distributeMachinePillBudgets([], 4, -1), []);
 });

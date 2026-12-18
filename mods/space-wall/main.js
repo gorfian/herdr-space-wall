@@ -55,6 +55,7 @@ import {
   cycleAttention,
   densityMaxTiles,
   describeTreeTopology,
+  distributeMachinePillBudgets,
   equalizeSplitTree,
   extractNodeWeights,
   findLeafBySlotKey,
@@ -1493,6 +1494,53 @@ function openViewPopup(atPos = null) {
   });
 }
 
+function openTabListPopup(slotIdx, preferredMachine = null, atPos = null, anchorRect = null, estHeight = 320) {
+  closeActiveWallPopup();
+  const winW = shared(SIZE_KEY)?.width || 1280;
+  const winH = shared(SIZE_KEY)?.height || 800;
+  const popupW = 288;
+  const popupH = Math.max(140, Math.min(420, Math.round(estHeight || 320)));
+  let x;
+  let y;
+  if (atPos?.x != null && atPos?.y != null) {
+    x = Math.round(atPos.x - 100);
+    y = Math.round(atPos.y + 14);
+  } else if (anchorRect) {
+    x = Math.round(anchorRect.x + Math.min(Math.max(12, anchorRect.w - popupW - 12), 160));
+    y = Math.round(anchorRect.y + 34);
+  } else {
+    x = Math.round(winW / 2 - popupW / 2);
+    y = 76;
+  }
+  x = Math.max(12, Math.min(winW - popupW - 12, x));
+  y = Math.max(42, Math.min(winH - popupH - 12, y));
+  openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y },
+    props: { tabList: true, slot: slotIdx, preferredMachine: preferredMachine ?? "" },
+  });
+}
+
+function openLoungeListPopup(atPos = null) {
+  closeActiveWallPopup();
+  const winW = shared(SIZE_KEY)?.width || 1280;
+  const winH = shared(SIZE_KEY)?.height || 800;
+  const popupW = 320;
+  const count = Math.max(1, agents().length);
+  const estH = Math.min(416, 54 + count * 34);
+  const x = atPos?.x != null ? Math.max(12, Math.min(winW - popupW - 12, Math.round(atPos.x))) : 12;
+  const y = Math.max(44, Math.round(winH - estH - 42));
+  openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y },
+    props: { loungeList: true },
+  });
+}
+
 function swapTileLeaves(fromLeafId, targetLeafId, label = null) {
   const saved = shared(STATE_KEY);
   const liveTree = layout();
@@ -2075,10 +2123,12 @@ function renderTopBar() {
   ).length;
 
   const blocked = ag.filter((a) => a.status === "blocked");
-  const workingCount = ag.filter((a) => a.status === "working").length;
+  const working = ag.filter((a) => a.status === "working");
+  const workingCount = working.length;
   const done = ag.filter((a) => a.status === "done");
 
   const nextBlocked = cycleAttention(blocked, curTerm);
+  const nextWorking = cycleAttention(working, curTerm);
   const nextDone = cycleAttention(done, curTerm);
   const isMaximized = Boolean(saved?.maximizedKey);
   const isCustom = Boolean(saved?.customTree);
@@ -2239,9 +2289,19 @@ function renderTopBar() {
         .when(workingCount > 0, (el) =>
           el.child(
             h_flex()
+              .id("wall-jump-working")
+              .h(22)
+              .px(8)
               .gap(4)
+              .rounded(6)
               .items_center()
               .flex_none()
+              .cursor_pointer()
+              .bg("#00000000")
+              .hover((s) => s.bg(t.hover))
+              .tooltip(`Cycle working → ${nextWorking?.space_name ?? "agent"}`)
+              .on_mouse_down("left", stop)
+              .on_click(() => attempt(() => jumpToAgent(nextWorking)))
               .text_size(11)
               .text_color(t.muted)
               .child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900))
@@ -2541,18 +2601,54 @@ function renderCardHeader(view, p) {
     return { shown: [...list.slice(0, safeCap - 1), list[activeIdx]], extra: list.length - safeCap };
   };
 
+  const tileAnchorRect = isMaximized
+    ? { x: gridBox.x, y: gridBox.y, w: gridBox.w, h: gridBox.h }
+    : leafRect
+      ? { x: gridBox.x + leafRect.x, y: gridBox.y + leafRect.y, w: leafRect.w, h: leafRect.h }
+      : null;
+  const estTabPopupHeight = 56 + items.length * 32 + (isMultiMachine ? machineGroups.length * 24 : 0);
+
+  const renderOverflowBtn = (id, extraCount, tip, preferredMachine = null) =>
+    h_flex()
+      .id(id)
+      .h(20)
+      .px(6)
+      .gap(2)
+      .rounded(6)
+      .items_center()
+      .flex_none()
+      .cursor_pointer()
+      .text_size(11)
+      .font_medium()
+      .text_color(t.muted)
+      .bg(t.raised)
+      .border(1)
+      .border_color(t.border)
+      .hover((s) => s.bg(t.selected).text_color(t.foreground).border_color(t.accent))
+      .tooltip(`${tip} — click to pick any tab`)
+      .on_mouse_down("left", stop)
+      .on_click((e) => attempt(() => openTabListPopup(slotIdx, preferredMachine, e?.position ?? null, tileAnchorRect, estTabPopupHeight)))
+      .child(`+${extraCount}`)
+      .child(div().text_size(9).text_color(t.dim).child("▾"));
+
   const tabAreaChildren = [];
-  if (isMultiMachine) {
-    // Calm inline machine dot before each machine's first pill (no boxes-in-boxes)
-    const perGroupBase = Math.max(1, Math.floor(totalPillBudget / machineGroups.length));
-    let remainder = Math.max(0, totalPillBudget - perGroupBase * machineGroups.length);
+  let pinnedOverflowBtn = null;
+  const canShowAllMachinesInline =
+    !isMultiMachine || (tileWidthPx >= 260 + machineGroups.length * 195 && totalPillBudget >= machineGroups.length);
+
+  if (isMultiMachine && canShowAllMachinesInline) {
+    // Water-fill pill budget across machines so smaller machines never starve larger ones
+    const activeGroupIdx = machineGroups.findIndex((mg) => mg.items.some((it) => it.terminal === p.terminal));
+    const caps = distributeMachinePillBudgets(
+      machineGroups.map((mg) => mg.items.length),
+      totalPillBudget,
+      activeGroupIdx,
+    );
     machineGroups.forEach((mg, gIdx) => {
       if (gIdx > 0) tabAreaChildren.push(div().w(1).h(12).flex_none().bg(t.border));
       const counts = new Map();
       for (const it of mg.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
-      const hasActive = mg.items.some((it) => it.terminal === p.terminal);
-      const cap = perGroupBase + (hasActive && remainder > 0 ? (remainder--, 1) : 0);
-      const { shown, extra } = pickVisibleItems(mg.items, cap);
+      const { shown, extra } = pickVisibleItems(mg.items, caps[gIdx] ?? 1);
       tabAreaChildren.push(
         h_flex()
           .id(`wall-mdot-${slotIdx}-${gIdx}`)
@@ -2568,16 +2664,46 @@ function renderCardHeader(view, p) {
       }
       if (extra > 0) {
         tabAreaChildren.push(
-          div()
-            .px(4)
-            .text_size(11)
-            .text_color(t.dim)
-            .flex_none()
-            .tooltip(`${extra} more ${extra === 1 ? "tab" : "tabs"} on ${mg.label}`)
-            .child(`+${extra}`),
+          renderOverflowBtn(
+            `wall-more-${slotIdx}-${gIdx}`,
+            extra,
+            `${extra} more ${extra === 1 ? "tab" : "tabs"} on ${mg.label}`,
+            mg.machine || "__local__",
+          ),
         );
       }
     });
+  } else if (isMultiMachine) {
+    // Narrow merged tile: show active machine + active tab cleanly and pin unified +N ▾ outside overflow_hidden
+    const activeGroupIdx = machineGroups.findIndex((mg) => mg.items.some((it) => it.terminal === p.terminal));
+    const activeGroup = machineGroups[activeGroupIdx >= 0 ? activeGroupIdx : 0];
+    const counts = new Map();
+    for (const it of activeGroup.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
+    const { shown } = pickVisibleItems(activeGroup.items, Math.min(activeGroup.items.length, totalPillBudget));
+    if (!compactTile) {
+      tabAreaChildren.push(
+        h_flex()
+          .id(`wall-mdot-${slotIdx}-active`)
+          .gap(4)
+          .items_center()
+          .flex_none()
+          .tooltip(`Active machine: ${activeGroup.label}`)
+          .child(div().size(6).rounded(3).bg(activeGroup.color))
+          .child(div().text_size(11).font_medium().text_color(activeGroup.color).child(activeGroup.label)),
+      );
+    }
+    for (let i = 0; i < shown.length; i++) {
+      tabAreaChildren.push(renderTabPill(shown[i], `wall-mpill-${slotIdx}-c-${i}`, counts, Math.min(12, maxLabelLen), showElapsed));
+    }
+    const extraTotal = Math.max(0, items.length - shown.length);
+    if (extraTotal > 0) {
+      pinnedOverflowBtn = renderOverflowBtn(
+        `wall-more-${slotIdx}`,
+        extraTotal,
+        `${extraTotal} more ${extraTotal === 1 ? "tab" : "tabs"} across ${machineGroups.map((g) => g.label).join(", ")}`,
+        null,
+      );
+    }
   } else {
     const counts = new Map();
     for (const it of items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
@@ -2586,14 +2712,11 @@ function renderCardHeader(view, p) {
       tabAreaChildren.push(renderTabPill(shown[i], `wall-pill-${slotIdx}-${i}`, counts, maxLabelLen, showElapsed));
     }
     if (extra > 0) {
-      tabAreaChildren.push(
-        div()
-          .px(4)
-          .text_size(11)
-          .text_color(t.dim)
-          .flex_none()
-          .tooltip(`${extra} more ${extra === 1 ? "tab" : "tabs"} in this space`)
-          .child(`+${extra}`),
+      pinnedOverflowBtn = renderOverflowBtn(
+        `wall-more-${slotIdx}`,
+        extra,
+        `${extra} more ${extra === 1 ? "tab" : "tabs"} in this space`,
+        null,
       );
     }
   }
@@ -2856,6 +2979,7 @@ function renderCardHeader(view, p) {
               .overflow_hidden()
               .children(tabAreaChildren),
           )
+          .when(Boolean(pinnedOverflowBtn), (el) => el.child(pinnedOverflowBtn))
           .child(newTabBtn)
           // Right window-management actions (decluttered: seams own split/swap/merge/resize!)
           .child(
@@ -3023,6 +3147,25 @@ function renderCatLounge() {
         .child(div().text_size(11).font_semibold().text_color(t.muted).child(packMeta(prefs.pack).dockTitle))
         .child(modeBtn("wall-lounge-attn", "Attention", attentionOnly, "attention", "Show only agents that need attention (blocked or done)"))
         .child(modeBtn("wall-lounge-all", `All (${ag.length})`, !attentionOnly, "all", "Show all live agents across all spaces"))
+        .when(ag.length > 0, (el) =>
+          el.child(
+            h_flex()
+              .id("wall-lounge-browse")
+              .h(20)
+              .px(6)
+              .rounded(6)
+              .items_center()
+              .flex_none()
+              .cursor_pointer()
+              .text_size(11)
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`Open scrollable list of all ${ag.length} live agents`)
+              .on_mouse_down("left", stop)
+              .on_click((e) => attempt(() => openLoungeListPopup(e?.position ?? null)))
+              .child("▾"),
+          ),
+        )
         .child(div().w(1).h(12).bg(t.border)),
     )
     .child(
@@ -4409,7 +4552,7 @@ function renderEmptyTile(view, p) {
     }
   }
 
-  // Build clickable sibling tabs from currently on-wall spaces (for side-by-side same-space agents!)
+  // Build clickable sibling tabs from currently on-wall spaces (uncapped — Empty Tile scrolls cleanly; agents first!)
   const siblingTabs = [];
   const seenTabTerms = new Set();
   for (const s of slots) {
@@ -4426,10 +4569,9 @@ function renderEmptyTile(view, p) {
         spaceIds: gSpaces.map((x) => x.id),
         primarySpaceId: it.spaceId ?? gSpaces[0]?.id ?? s.spaceId,
       });
-      if (siblingTabs.length >= 6) break;
     }
-    if (siblingTabs.length >= 6) break;
   }
+  siblingTabs.sort((a, b) => Number(Boolean(b.item.isAgent)) - Number(Boolean(a.item.isAgent)));
 
   const canCancel = slots.length > 1 && Boolean(leafId);
   const activeDrag = shared(TILE_DRAG_KEY);
@@ -4968,12 +5110,19 @@ function renderPresetsPopup(view, p) {
         .child(modePill("wall-d-6", "3×2", !isCustom && prefs.density === "3x2", "3x2", "6 tiles max"))
         .child(modePill("wall-d-focus", "Focus", !isCustom && prefs.density === "focus", "focus", "Hero left tile + side stack")),
     )
-    // 2. Saved Presets (with calm empty state)
+    // 2. Saved Presets (with calm empty state + scrollable cap so footer never clips)
     .child(
       v_flex()
         .gap(4)
         .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("SAVED PRESETS"))
-        .when(snapRows.length > 0, (el) => el.children(snapRows))
+        .when(snapRows.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .gap(2)
+              .when(snapRows.length > 4, (box) => box.max_h(184).overflow_y_scrollbar())
+              .children(snapRows),
+          ),
+        )
         .when(snapRows.length === 0, (el) =>
           el.child(div().px(6).py(4).text_size(11).text_color(t.dim).child("No saved presets yet — save the current wall below.")),
         ),
@@ -5280,9 +5429,9 @@ function renderViewPopup(p) {
           ),
         ),
     )
-    // 4. Themes
+    // 4. Themes (uncapped, scrolls cleanly when many themes are installed)
     .when(themeList.length > 0, (el) => {
-      const themeChips = themeList.slice(0, 10).map((th) => {
+      const themeChips = themeList.map((th) => {
         const bgHex = th.colors?.background || (th.light ? "#f5f5f5" : "#1e2024");
         const accHex = th.colors?.accent || t.accent;
         const isActive =
@@ -5324,9 +5473,288 @@ function renderViewPopup(p) {
           .border_t(1)
           .border_color(t.border)
           .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("THEME"))
-          .child(h_flex().flex_wrap().gap(4).children(themeChips)),
+          .child(
+            h_flex()
+              .flex_wrap()
+              .gap(4)
+              .when(themeChips.length > 8, (box) => box.max_h(116).overflow_y_scrollbar())
+              .children(themeChips),
+          ),
       );
     });
+}
+
+function renderTabListPopup(p) {
+  const t = theme();
+  const dark = isDarkHex(t.background);
+  const prefs = getPrefs();
+  const saved = shared(STATE_KEY);
+  const slots = saved?.slots ?? [];
+  const slotIdx = Number(p.slot);
+  const slotObj = slots[slotIdx];
+  if (!slotObj) return div();
+
+  const sp = spaces();
+  const ps = panes();
+  const ag = agents();
+  const now = Date.now();
+  const groupSpaces = resolveSlotSpaces(slotObj, sp);
+  const primarySpace = groupSpaces[0];
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+  const items = terminalsForGroup(groupSpaces, ps, ag).map((it) => labelTab(it, labels));
+  const machineGroups = groupItemsByMachine(items, dark);
+  const isMultiMachine = machineGroups.length > 1;
+  const displayName = primarySpace?.name ?? slotObj.name ?? "space";
+  const { breed } = spaceColorInfo(primarySpace ?? { id: slotObj.spaceId, name: displayName });
+
+  // Order clicked machine first when merged so the tabs the user clicked "+N" for are right at the top
+  const prefKey = String(p.preferredMachine || "");
+  const orderedGroups = [...machineGroups].sort((a, b) => {
+    const ka = a.machine || "__local__";
+    const kb = b.machine || "__local__";
+    if (prefKey && ka === prefKey && kb !== prefKey) return -1;
+    if (prefKey && kb === prefKey && ka !== prefKey) return 1;
+    return 0;
+  });
+
+  const pickTabFromPopup = (termAddr) => {
+    const state = shared(STATE_KEY);
+    const cur = state?.slots ?? [];
+    closeOverlay(p.overlay);
+    const existing = cur.find((s) => s.terminal === termAddr);
+    if (existing) {
+      applyWallSlots(cur, { focusTerminal: termAddr, maximizedKey: state.maximizedKey ? slotKeyOf(existing) : null });
+      return;
+    }
+    const next = switchCardTerminal(cur, slotIdx, termAddr);
+    applyWallSlots(next, { focusTerminal: termAddr, preserveWeights: true });
+  };
+
+  const rows = [];
+  orderedGroups.forEach((mg, gIdx) => {
+    if (isMultiMachine) {
+      rows.push(
+        h_flex()
+          .px(6)
+          .pt(gIdx > 0 ? 8 : 2)
+          .pb(2)
+          .gap(5)
+          .items_center()
+          .child(div().size(6).rounded(3).bg(mg.color))
+          .child(div().text_size(10.5).font_semibold().text_color(mg.color).child(`${mg.label.toUpperCase()} (${mg.items.length})`)),
+      );
+    }
+    const counts = new Map();
+    for (const it of mg.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
+    mg.items.forEach((item, idx) => {
+      const selected = item.terminal === slotObj.terminal;
+      const iconEl = programIcon(t, item.program);
+      const tag = labels.get(item.terminal);
+      const rawLabel = (counts.get(item.tabName) ?? 0) > 1 ? `${item.tabName} #${item.tabIndex}` : item.tabName;
+      const elapsed = item.isAgent ? formatElapsed(item.since, now) : "";
+      const isRemote = Boolean(item.machine || String(item.terminal || "").includes("/"));
+      const avatarEl =
+        prefs.cats && (item.isAgent || tag?.avatar)
+          ? companionAvatarEl(breed, item.status, 18, { pack: prefs.pack, avatarLabel: tag?.avatar || "", isRemote })
+          : iconEl;
+
+      rows.push(
+        h_flex()
+          .id(`wall-tl-${gIdx}-${idx}`)
+          .w_full()
+          .h(30)
+          .px(8)
+          .gap(7)
+          .rounded(6)
+          .items_center()
+          .cursor_pointer()
+          .when(selected, (el) => el.bg(t.selected).text_color(t.foreground).font_medium())
+          .when(!selected, (el) => el.text_color(t.foreground).hover((s) => s.bg(t.hover)))
+          .tooltip(`${machineLabel(item.machine)} · ${item.title || rawLabel}${item.tabId ? " (right-click for tab menu)" : ""}`)
+          .on_mouse_down("left", stop)
+          .on_mouse_down("right", (_e, rightCx) => {
+            rightCx.stop_propagation();
+            if (item.tabId) {
+              closeOverlay(p.overlay);
+              openOverlay({
+                mod: "menu",
+                kind: "popup",
+                width: 200,
+                props: { tab: "tab", target: { id: item.tabId, space: item.spaceId } },
+              });
+            }
+          })
+          .on_click(() => attempt(() => pickTabFromPopup(item.terminal)))
+          .child(statusBadge(t, item.status, true))
+          .when(Boolean(avatarEl), (el) => el.child(avatarEl))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(rawLabel))
+          .when(Boolean(elapsed), (el) => el.child(div().text_size(10.5).text_color(t.dim).flex_none().child(elapsed)))
+          .when(selected, (el) => el.child(div().text_size(11).text_color(t.accent).flex_none().child("✓"))),
+      );
+    });
+  });
+
+  return v_flex()
+    .id("space-wall-tab-list")
+    .w_full()
+    .bg(t.popover)
+    .p(10)
+    .gap(6)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .pb(4)
+        .border_b(1)
+        .border_color(t.border)
+        .child(
+          div()
+            .truncate()
+            .text_size(12.5)
+            .font_semibold()
+            .text_color(t.foreground)
+            .child(`${displayName} · ${items.length} ${items.length === 1 ? "tab" : "tabs"}`),
+        )
+        .child(
+          h_flex()
+            .id("wall-tl-close")
+            .size(20)
+            .rounded(5)
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop)
+            .on_click(() => closeOverlay(p.overlay))
+            .child(wallIcon("close", 11)),
+        ),
+    )
+    .child(v_flex().max_h(360).gap(2).overflow_y_scrollbar().children(rows));
+}
+
+function renderLoungeListPopup(p) {
+  const t = theme();
+  const dark = isDarkHex(t.background);
+  const prefs = getPrefs();
+  const sp = spaces();
+  const ag = agents();
+  const f = focused();
+  const now = Date.now();
+  const spaceById = new Map(sp.map((s) => [s.id, s]));
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+  const spaceOrder = new Map(sp.map((s, i) => [s.id, i]));
+  const rank = (st) => (st === "blocked" ? 0 : st === "done" ? 1 : st === "working" ? 2 : 3);
+  const sorted = [...ag].sort((a, b) => {
+    const rd = rank(a.status) - rank(b.status);
+    if (rd !== 0) return rd;
+    return (spaceOrder.get(a.space) ?? 999) - (spaceOrder.get(b.space) ?? 999);
+  });
+
+  const rows = sorted.map((agent, idx) => {
+    const space = spaceById.get(agent.space);
+    const { breed } = spaceColorInfo(space ?? { id: agent.space, name: agent.space_name });
+    const tag = labels.get(agent.address);
+    const spaceName = space?.name ?? agent.space_name ?? "space";
+    const name = tag?.name || spaceName;
+    const elapsed = formatElapsed(agent.since, now);
+    const isFocused = f?.terminal === agent.address;
+    const isBlocked = agent.status === "blocked";
+    const isRemote = Boolean(space?.machine || String(agent.address || "").includes("/"));
+
+    return h_flex()
+      .id(`wall-ll-${idx}`)
+      .w_full()
+      .h(32)
+      .px(8)
+      .gap(7)
+      .rounded(6)
+      .items_center()
+      .cursor_pointer()
+      .when(isBlocked, (el) => el.bg(withAlpha(t.blocked, "18")))
+      .when(!isBlocked && isFocused, (el) => el.bg(t.selected))
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`${[tag?.name, spaceName, tag?.info].filter(Boolean).join(" · ")} (${machineLabel(space?.machine)})`)
+      .on_mouse_down("left", stop)
+      .on_click(() =>
+        attempt(() => {
+          closeOverlay(p.overlay);
+          jumpToAgent(agent);
+        }),
+      )
+      .child(
+        prefs.cats
+          ? companionAvatarEl(breed, agent.status, 20, { pack: prefs.pack, avatarLabel: tag?.avatar || "", isRemote })
+          : statusBadge(t, agent.status, true),
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .child(
+                div()
+                  .truncate()
+                  .text_size(12)
+                  .font_medium()
+                  .text_color(isBlocked ? t.blocked : t.foreground)
+                  .child(name),
+              )
+              .when(Boolean(tag?.name && spaceName && tag.name !== spaceName), (el) =>
+                el.child(div().text_size(10.5).text_color(t.dim).truncate().child(`· ${spaceName}`)),
+              ),
+          ),
+      )
+      .when(Boolean(space?.machine), (el) => el.child(machineChip(space.machine, dark, true)))
+      .when(Boolean(elapsed), (el) => el.child(div().text_size(10.5).text_color(t.dim).flex_none().child(elapsed)));
+  });
+
+  return v_flex()
+    .id("space-wall-lounge-list")
+    .w_full()
+    .bg(t.popover)
+    .p(10)
+    .gap(6)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .pb(4)
+        .border_b(1)
+        .border_color(t.border)
+        .child(
+          div()
+            .text_size(12.5)
+            .font_semibold()
+            .text_color(t.foreground)
+            .child(`${packMeta(prefs.pack).dockTitle} · ${ag.length} live`),
+        )
+        .child(
+          h_flex()
+            .id("wall-ll-close")
+            .size(20)
+            .rounded(5)
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop)
+            .on_click(() => closeOverlay(p.overlay))
+            .child(wallIcon("close", 11)),
+        ),
+    )
+    .child(
+      v_flex()
+        .max_h(360)
+        .gap(2)
+        .overflow_y_scrollbar()
+        .children(rows)
+        .when(!rows.length, (el) => el.child(div().px(6).py(8).text_size(11).text_color(t.dim).child("No live agents right now."))),
+    );
 }
 
 export default class SpaceWall extends View {
@@ -5385,7 +5813,7 @@ export default class SpaceWall extends View {
       this.handle = cx.focus_handle();
       return;
     }
-    if (p.viewMenu) {
+    if (p.viewMenu || p.tabList || p.loungeList) {
       if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
       return;
     }
@@ -5458,7 +5886,7 @@ export default class SpaceWall extends View {
       });
       return;
     }
-    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu) return;
+    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu || p.tabList || p.loungeList) return;
     cx.spawn(async () => {
       attempt(() => toggle("spaces"));
       if (p.overlay) closeOverlay(p.overlay);
@@ -5507,6 +5935,8 @@ export default class SpaceWall extends View {
     if (p.seamMerge) return renderSeamMergeMenu(p);
     if (p.presets) return renderPresetsPopup(this, p);
     if (p.viewMenu) return renderViewPopup(p);
+    if (p.tabList) return renderTabListPopup(p);
+    if (p.loungeList) return renderLoungeListPopup(p);
     if (p.lounge) return renderCatLounge();
     if (p.picker) return renderSpacePicker(this, p);
     if (p.newTab) return renderNewTabMenu(this, p);

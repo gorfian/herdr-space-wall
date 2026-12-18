@@ -2272,6 +2272,35 @@ export function pillBudgetForWidth(tileWidthPx, { merged = false, remoteChip = f
 }
 
 /**
+ * Water-fill pill budget across merged machine groups so smaller machines
+ * never waste unused pill slots while larger machines overflow needlessly.
+ */
+export function distributeMachinePillBudgets(groupSizes, totalBudget, activeGroupIdx = -1) {
+  const sizes = (groupSizes ?? []).map((n) => Math.max(0, Math.trunc(Number(n) || 0)));
+  if (!sizes.length) return [];
+  const budget = Math.max(sizes.filter((n) => n > 0).length, Math.trunc(Number(totalBudget) || 0));
+  const alloc = sizes.map((n) => (n > 0 ? 1 : 0));
+  let used = alloc.reduce((a, b) => a + b, 0);
+  while (used < budget) {
+    let best = -1;
+    for (let i = 0; i < sizes.length; i++) {
+      if (alloc[i] >= sizes[i]) continue;
+      if (
+        best < 0 ||
+        alloc[i] < alloc[best] ||
+        (alloc[i] === alloc[best] && i === activeGroupIdx && best !== activeGroupIdx)
+      ) {
+        best = i;
+      }
+    }
+    if (best < 0) break;
+    alloc[best] += 1;
+    used += 1;
+  }
+  return alloc;
+}
+
+/**
  * 2D geometric directional navigation across any arbitrary nested H/V split tree.
  * Picks the adjacent tile in `direction` with the tightest edge gap and best center alignment.
  */
