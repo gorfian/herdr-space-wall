@@ -17,13 +17,17 @@ import {
   contrastTextOn,
   createWallSnapshot,
   cycleAttention,
+  cycleSlotTerminal,
   densityMaxTiles,
   describeTreeTopology,
   distributeMachinePillBudgets,
   equalizeSplitTree,
+  estimateTabPillWidth,
   extractNodeWeights,
+  filterQuickJumpItems,
   findLeafBySlotKey,
   findSpawnedTerminal,
+  fitTabBudgetsForWidth,
   formatElapsed,
   groupItemsByMachine,
   groupSpacesByMachine,
@@ -31,6 +35,7 @@ import {
   groupUrgentStatus,
   hasDeadSlotTerminal,
   hasMergeableSpaces,
+  hiddenUrgentStatus,
   hitTestTileDrop,
   insertLeafAtOuterEdge,
   insertLeafAtSeam,
@@ -1335,4 +1340,112 @@ test("distributeMachinePillBudgets water-fills unused slots across merged machin
   // Tight budget still guarantees at least 1 per non-empty machine
   assert.deepEqual(distributeMachinePillBudgets([6, 3], 2, 0), [1, 1]);
   assert.deepEqual(distributeMachinePillBudgets([], 4, -1), []);
+});
+
+test("hiddenUrgentStatus reports highest-priority hidden agent status and counts", () => {
+  const items = [
+    { terminal: "t1", status: "blocked" },
+    { terminal: "t2", status: "idle" },
+    { terminal: "t3", status: "done" },
+    { terminal: "t4", status: "working" },
+    { terminal: "t5", status: "blocked" },
+  ];
+  // When t1 is shown, hidden tabs are t2..t5 (1 blocked, 1 done, 1 working)
+  assert.deepEqual(hiddenUrgentStatus(items, [items[0]]), {
+    status: "blocked",
+    blocked: 1,
+    done: 1,
+    working: 1,
+    hiddenCount: 4,
+  });
+  // When both blocked tabs are shown, hidden status drops to "done"
+  assert.deepEqual(hiddenUrgentStatus(items, [items[0], items[4]]), {
+    status: "done",
+    blocked: 0,
+    done: 1,
+    working: 1,
+    hiddenCount: 3,
+  });
+  // When only idle or working remain hidden
+  assert.deepEqual(hiddenUrgentStatus(items, [items[0], items[2], items[4]]), {
+    status: "working",
+    blocked: 0,
+    done: 0,
+    working: 1,
+    hiddenCount: 2,
+  });
+  // When everything is shown, status is null and hiddenCount is 0
+  assert.deepEqual(hiddenUrgentStatus(items, items), {
+    status: null,
+    blocked: 0,
+    done: 0,
+    working: 0,
+    hiddenCount: 0,
+  });
+});
+
+test("cycleSlotTerminal steps forward and backward with wraparound across merged tabs", () => {
+  const items = [{ terminal: "t1" }, { terminal: "t2" }, { terminal: "remote/t3" }];
+  assert.equal(cycleSlotTerminal(items, "t1", 1), "t2");
+  assert.equal(cycleSlotTerminal(items, "remote/t3", 1), "t1");
+  assert.equal(cycleSlotTerminal(items, "t1", -1), "remote/t3");
+  assert.equal(cycleSlotTerminal(items, "t2", -1), "t1");
+  assert.equal(cycleSlotTerminal(items, "missing", 1), "t1");
+  assert.equal(cycleSlotTerminal(items, "missing", -1), "remote/t3");
+  assert.equal(cycleSlotTerminal([{ terminal: "only" }], "only", 1), "only");
+  assert.equal(cycleSlotTerminal([], "t1", 1), null);
+});
+
+test("filterQuickJumpItems ranks exact, prefix, and multi-token matches across agents, tabs, and spaces", () => {
+  const entries = [
+    { kind: "agent", name: "Nova", tabName: "Special Review", spaceName: "Compass", info: "api refactor", machine: "local", status: "working", program: "claude" },
+    { kind: "agent", name: "Scout", tabName: "", spaceName: "Waypoints", info: "test suite", machine: "remote-a", status: "blocked", program: "codex" },
+    { kind: "agent", name: "Echo", tabName: "", spaceName: "Compass", info: "docs polish", machine: "local", status: "done", program: "gemini" },
+    { kind: "tab", name: "bash", tabName: "", spaceName: "Compass", machine: "local", status: null, program: "bash" },
+    { kind: "space", name: "Trail API", tabName: "", spaceName: "Trail API", machine: "remote-a", status: "idle" },
+  ];
+  // Empty query preserves input order without mutating
+  assert.deepEqual(filterQuickJumpItems(entries, "").map((e) => e.name), ["Nova", "Scout", "Echo", "bash", "Trail API"]);
+  // Exact & prefix matching (including explicitly named tab on a labeled agent)
+  assert.deepEqual(filterQuickJumpItems(entries, "eco").map((e) => e.name), []);
+  assert.deepEqual(filterQuickJumpItems(entries, "echo").map((e) => e.name), ["Echo"]);
+  assert.deepEqual(filterQuickJumpItems(entries, "Special Review").map((e) => e.name), ["Nova"]);
+  assert.deepEqual(filterQuickJumpItems(entries, "special").map((e) => e.name), ["Nova"]);
+  // Multi-token across space + machine / status
+  assert.deepEqual(filterQuickJumpItems(entries, "compass done").map((e) => e.name), ["Echo"]);
+  assert.deepEqual(filterQuickJumpItems(entries, "remote-a needs").map((e) => e.name), ["Scout"]);
+  assert.deepEqual(filterQuickJumpItems(entries, "remote-a").map((e) => e.name), ["Scout", "Trail API"]);
+  // Kind & status tie-breaking on shared space match
+  assert.deepEqual(filterQuickJumpItems(entries, "compass").map((e) => e.name), ["Echo", "Nova", "bash"]);
+});
+
+test("fitTabBudgetsForWidth shows all tabs whenever space permits and only overflows when actually tight", () => {
+  const merged9 = [
+    {
+      labelLen: 5,
+      items: [
+        { labelLen: 5, selected: true },
+        { labelLen: 6 },
+        { labelLen: 4 },
+        { labelLen: 4 },
+        { labelLen: 6 },
+        { labelLen: 4 },
+      ],
+    },
+    {
+      labelLen: 4,
+      items: [{ labelLen: 7 }, { labelLen: 4 }, { labelLen: 6 }],
+    },
+  ];
+  // Wide strip (~1100px): ALL 9 tabs fit with zero overflow pulldown!
+  assert.deepEqual(fitTabBudgetsForWidth(1100, merged9, { activeGroupIdx: 0, showElapsed: true }), [6, 3]);
+  // Medium strip (~740px): overflows cleanly only by what doesn't fit
+  const med = fitTabBudgetsForWidth(740, merged9, { activeGroupIdx: 0, showElapsed: true });
+  assert.ok(med[0] + med[1] < 9 && med[0] >= 3 && med[1] >= 2);
+  // Single-machine 5 tabs on a wide strip shows all 5; on a tight strip (320px) overflows cleanly
+  const single5 = [{ labelLen: 0, items: [5, 5, 4, 4, 4].map((l, i) => ({ labelLen: l, selected: i === 0 })) }];
+  assert.deepEqual(fitTabBudgetsForWidth(520, single5, { activeGroupIdx: 0, showElapsed: true }), [5]);
+  const tight = fitTabBudgetsForWidth(320, single5, { activeGroupIdx: 0, showElapsed: true });
+  assert.ok(tight[0] >= 2 && tight[0] < 5);
+  assert.ok(estimateTabPillWidth(5, { selected: true, showElapsed: true }) > estimateTabPillWidth(5));
 });

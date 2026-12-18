@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test & package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Preserve exact LF line endings across platforms
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Space Wall unit tests
+        run: node --test mods/space-wall/grid.test.mjs
+
+      - name: Verify manifests, SVGs, layout boundary, and deterministic ZIP
+        run: python .github/scripts/verify_repo.py --build-zip dist
+
+      - name: Upload checksum artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256-${{ matrix.os }}
+          path: dist/*.sha256
+          if-no-files-found: error
+
+  cross-platform-parity:
+    name: Cross-platform ZIP parity
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Ubuntu checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: sha256-ubuntu-latest
+          path: checksums/ubuntu
+
+      - name: Download Windows checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: sha256-windows-latest
+          path: checksums/windows
+
+      - name: Assert byte-for-byte identical archive across Linux and Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          UBUNTU_LINE=$(cat checksums/ubuntu/*.sha256)
+          WINDOWS_LINE=$(cat checksums/windows/*.sha256)
+          echo "Ubuntu:  $UBUNTU_LINE"
+          echo "Windows: $WINDOWS_LINE"
+          test "$UBUNTU_LINE" = "$WINDOWS_LINE"
+          {
+            echo "### Cross-Platform Deterministic ZIP Parity"
+            echo ""
+            echo "| Runner | SHA-256 |"
+            echo "| --- | --- |"
+            echo "| ubuntu-latest | \`$UBUNTU_LINE\` |"
+            echo "| windows-latest | \`$WINDOWS_LINE\` |"
+            echo ""
+            echo "Result: **Byte-for-byte identical**"
+          } >> "$GITHUB_STEP_SUMMARY"

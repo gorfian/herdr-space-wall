@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.8.1",
+  "version": "1.9.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -17,6 +17,27 @@
       "group": "Layout",
       "words": "next attention blocked done needs you cycle jump agent space wall",
       "about": "Cycle focus through blocked agents first, then done agents, across all tiles"
+    },
+    {
+      "title": "Space Wall: Quick Jump to Agent / Tab / Space",
+      "command": "space-wall.quick_jump",
+      "group": "Layout",
+      "words": "quick jump search filter find agent tab space lounge roster switch space wall",
+      "about": "Open the searchable Quick Jump popover to jump straight to any live agent, tab, or space"
+    },
+    {
+      "title": "Space Wall: Next Tab in Focused Tile",
+      "command": "space-wall.next_tab",
+      "group": "Layout",
+      "words": "next tab cycle switch terminal agent merged tile space wall",
+      "about": "Switch the focused Space Wall tile to its next tab (wraps across merged machines)"
+    },
+    {
+      "title": "Space Wall: Previous Tab in Focused Tile",
+      "command": "space-wall.prev_tab",
+      "group": "Layout",
+      "words": "previous prev tab cycle switch terminal agent merged tile space wall",
+      "about": "Switch the focused Space Wall tile to its previous tab (wraps across merged machines)"
     },
     {
       "title": "Space Wall: New Tab in Focused Tile",

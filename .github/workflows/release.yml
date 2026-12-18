@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & build deterministic release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Preserve exact LF line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Space Wall unit tests
+        run: node --test mods/space-wall/grid.test.mjs
+
+      - name: Validate tag format, repo integrity, and build deterministic ZIP
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag format: $REF_NAME" >&2
+            exit 1
+          fi
+          python .github/scripts/verify_repo.py --check-tag "$REF_NAME" --build-zip dist
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            dist/herdr-space-wall-*.zip
+            dist/herdr-space-wall-*.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      discussions: write
+
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Publish or verify existing GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag format: $REF_NAME" >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum -c herdr-space-wall-*.zip.sha256)
+          ZIP_FILE=$(ls dist/herdr-space-wall-*.zip)
+          SHA_FILE=$(ls dist/herdr-space-wall-*.zip.sha256)
+          CI_SHA=$(awk '{print $1}' "$SHA_FILE")
+
+          if gh release view "$REF_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $REF_NAME already exists — verifying published ZIP matches CI build..."
+            mkdir -p verify-dl
+            gh release download "$REF_NAME" --repo "$REPO" --pattern "*.zip" --dir verify-dl --clobber
+            PUB_SHA=$(sha256sum verify-dl/herdr-space-wall-*.zip | awk '{print $1}')
+            echo "CI SHA-256:        $CI_SHA"
+            echo "Published SHA-256: $PUB_SHA"
+            test "$CI_SHA" = "$PUB_SHA"
+            MODE="Re-verified existing GitHub Release ZIP matches CI build"
+          else
+            echo "Publishing GitHub Release $REF_NAME via --verify-tag..."
+            gh release create "$REF_NAME" "$ZIP_FILE" "$SHA_FILE" \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "Space Wall $REF_NAME" \
+              --generate-notes \
+              --discussion-category Announcements
+            MODE="Published GitHub Release with deterministic ZIP + SHA-256"
+          fi
+
+          {
+            echo "### Space Wall $REF_NAME Release Verification"
+            echo ""
+            echo "- **Status:** $MODE"
+            echo "- **Archive:** \`$(basename "$ZIP_FILE")\`"
+            echo "- **SHA-256:** \`$CI_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -53,14 +53,18 @@ import {
   contrastTextOn,
   createWallSnapshot,
   cycleAttention,
+  cycleSlotTerminal,
   densityMaxTiles,
   describeTreeTopology,
   distributeMachinePillBudgets,
   equalizeSplitTree,
+  estimateTabPillWidth,
   extractNodeWeights,
+  filterQuickJumpItems,
   findLeafBySlotKey,
   findSpawnedTerminal,
   findSplitNode,
+  fitTabBudgetsForWidth,
   formatElapsed,
   groupItemsByMachine,
   groupSpacesByMachine,
@@ -68,6 +72,7 @@ import {
   groupUrgentStatus,
   hasDeadSlotTerminal,
   hasMergeableSpaces,
+  hiddenUrgentStatus,
   hitTestTileDrop,
   insertLeafAtOuterEdge,
   insertLeafAtSeam,
@@ -340,6 +345,10 @@ function companionAvatarEl(breed, status, size = 22, { pack = null, avatarLabel 
     .relative()
     .w(size)
     .h(size)
+    .rounded(radius)
+    .bg(t.raised)
+    .border(1)
+    .border_color(t.border)
     .flex_none()
     .child(img.rounded(radius))
     .when(Boolean(badgeColor), (el) =>
@@ -1523,22 +1532,54 @@ function openTabListPopup(slotIdx, preferredMachine = null, atPos = null, anchor
   });
 }
 
-function openLoungeListPopup(atPos = null) {
+function openLoungeListPopup(atPos = null, { centered = false } = {}) {
   closeActiveWallPopup();
   const winW = shared(SIZE_KEY)?.width || 1280;
   const winH = shared(SIZE_KEY)?.height || 800;
-  const popupW = 320;
+  const popupW = 340;
   const count = Math.max(1, agents().length);
-  const estH = Math.min(416, 54 + count * 34);
-  const x = atPos?.x != null ? Math.max(12, Math.min(winW - popupW - 12, Math.round(atPos.x))) : 12;
-  const y = Math.max(44, Math.round(winH - estH - 42));
+  const estH = Math.min(448, 104 + count * 34);
+  const x = centered
+    ? Math.max(12, Math.round(winW / 2 - popupW / 2))
+    : atPos?.x != null
+      ? Math.max(12, Math.min(winW - popupW - 12, Math.round(atPos.x)))
+      : 12;
+  const y = centered ? Math.max(46, Math.round(winH * 0.14)) : Math.max(44, Math.round(winH - estH - 42));
   openOverlay({
     mod: WALL_ID,
     kind: "popup",
     width: popupW,
     at: { x, y },
-    props: { loungeList: true },
+    props: { loungeList: true, quickJump: centered },
   });
+}
+
+function openQuickJumpPopup() {
+  if (!findNode(layout(), WALL_ID)) toggle("spaces");
+  openLoungeListPopup(null, { centered: true });
+}
+
+function cycleFocusedTileTab(delta = 1) {
+  const saved = shared(STATE_KEY);
+  const slots = saved?.slots ?? [];
+  if (!slots.length || !findNode(layout(), WALL_ID)) return;
+  const curTerm = focused()?.terminal;
+  let slotIdx = slots.findIndex((s) => s.terminal === curTerm);
+  if (slotIdx < 0) slotIdx = slots.findIndex((s) => !s?.empty);
+  if (slotIdx < 0) return;
+  const slotObj = slots[slotIdx];
+  const sp = spaces();
+  const groupSpaces = resolveSlotSpaces(slotObj, sp);
+  const items = terminalsForGroup(groupSpaces, panes(), agents());
+  const nextTerm = cycleSlotTerminal(items, slotObj.terminal, delta);
+  if (!nextTerm || nextTerm === slotObj.terminal) return;
+  const existing = slots.find((s) => s.terminal === nextTerm);
+  if (existing) {
+    applyWallSlots(slots, { focusTerminal: nextTerm, maximizedKey: saved.maximizedKey ? slotKeyOf(existing) : null });
+    return;
+  }
+  const next = switchCardTerminal(slots, slotIdx, nextTerm);
+  applyWallSlots(next, { focusTerminal: nextTerm, preserveWeights: true, maximizedKey: saved.maximizedKey });
 }
 
 function swapTileLeaves(fromLeafId, targetLeafId, label = null) {
@@ -2034,6 +2075,9 @@ const COMMANDS = {
   pack: () => dispatchWallCommand("pack:cycle"),
   maximize: () => toggleMaximizeForSlot(-1),
   next_attention: () => jumpToNextAttention(),
+  quick_jump: () => openQuickJumpPopup(),
+  next_tab: () => cycleFocusedTileTab(1),
+  prev_tab: () => cycleFocusedTileTab(-1),
   equalize: () => equalizeWall(),
   promote: () => promoteWallSlot(-1),
   move_left: () => moveWallSlot(-1, -1),
@@ -2590,8 +2634,35 @@ function renderCardHeader(view, p) {
     merged: isMultiMachine,
     remoteChip: !isMultiMachine && Boolean(primarySpace?.machine),
   });
+  const displayName = primarySpace?.name ?? slotObj.name ?? p.spaceId;
   const maxLabelLen = compactTile ? 7 : narrowTile ? 10 : tileWidthPx < 760 ? 12 : 14;
   const showElapsed = !narrowTile;
+  const namePx = Math.min(compactTile ? 58 : narrowTile ? 88 : 115, Math.ceil([...String(displayName || "")].length * 7.4));
+  const leftChromePx =
+    (compactTile ? 10 : 14) +
+    (totalSlots > 1 && !isMaximized ? 18 : 0) +
+    (prefs.cats ? 26 : 20) +
+    namePx +
+    (p.focusMode && slotIdx === 0 && !isMaximized ? 14 : 0) +
+    (isMultiMachine ? 18 + machineGroups.length * 7 : primarySpace?.machine ? (compactTile ? 10 : 54) : 0) +
+    28;
+  const rightActionCount =
+    1 + // zoom
+    (canPromote ? 1 : 0) +
+    (totalSlots > 1 || isMaximized ? 1 : 0) +
+    (canRemove ? 1 : 0);
+  const rightChromePx = 28 + rightActionCount * 28 + 12;
+  const availableStripPx = Math.max(80, Math.floor(tileWidthPx - leftChromePx - rightChromePx));
+
+  const pillDescriptor = (it, counts, capLen) => {
+    const rawLabel = (counts.get(it.tabName) ?? 0) > 1 ? `${it.tabName} #${it.tabIndex}` : it.tabName;
+    const selected = it.terminal === p.terminal;
+    return {
+      labelLen: Math.min(capLen, [...rawLabel].length),
+      selected,
+      hasClose: Boolean(selected && it.tabId && !it.isAgent),
+    };
+  };
 
   const pickVisibleItems = (list, cap) => {
     const safeCap = Math.max(1, cap);
@@ -2606,48 +2677,78 @@ function renderCardHeader(view, p) {
     : leafRect
       ? { x: gridBox.x + leafRect.x, y: gridBox.y + leafRect.y, w: leafRect.w, h: leafRect.h }
       : null;
-  const estTabPopupHeight = 56 + items.length * 32 + (isMultiMachine ? machineGroups.length * 24 : 0);
+  const estTabPopupHeight = 92 + items.length * 32 + (isMultiMachine ? machineGroups.length * 24 : 0);
 
-  const renderOverflowBtn = (id, extraCount, tip, preferredMachine = null) =>
-    h_flex()
+  const renderOverflowBtn = (id, extraCount, tip, preferredMachine = null, hiddenSummary = null) => {
+    const hStatus = hiddenSummary?.status ?? null;
+    const isHiddenBlocked = hStatus === "blocked";
+    const statusParts = [];
+    if (hiddenSummary?.blocked > 0) statusParts.push(`${hiddenSummary.blocked} needs you`);
+    if (hiddenSummary?.done > 0) statusParts.push(`${hiddenSummary.done} done`);
+    if (hiddenSummary?.working > 0) statusParts.push(`${hiddenSummary.working} working`);
+    const fullTip = `${tip}${statusParts.length ? ` (${statusParts.join(", ")})` : ""} — click to pick any tab`;
+    return h_flex()
       .id(id)
       .h(20)
       .px(6)
-      .gap(2)
+      .gap(3)
       .rounded(6)
       .items_center()
       .flex_none()
       .cursor_pointer()
       .text_size(11)
       .font_medium()
-      .text_color(t.muted)
-      .bg(t.raised)
-      .border(1)
-      .border_color(t.border)
-      .hover((s) => s.bg(t.selected).text_color(t.foreground).border_color(t.accent))
-      .tooltip(`${tip} — click to pick any tab`)
+      .when(isHiddenBlocked, (el) =>
+        el
+          .text_color(t.blocked)
+          .bg(withAlpha(t.blocked, "1c"))
+          .border(1)
+          .border_color(withAlpha(t.blocked, "66"))
+          .hover((s) => s.bg(withAlpha(t.blocked, "30")).border_color(t.blocked)),
+      )
+      .when(!isHiddenBlocked, (el) =>
+        el
+          .text_color(t.muted)
+          .bg(t.raised)
+          .border(1)
+          .border_color(t.border)
+          .hover((s) => s.bg(t.selected).text_color(t.foreground).border_color(t.accent)),
+      )
+      .tooltip(fullTip)
       .on_mouse_down("left", stop)
       .on_click((e) => attempt(() => openTabListPopup(slotIdx, preferredMachine, e?.position ?? null, tileAnchorRect, estTabPopupHeight)))
+      .when(Boolean(hStatus), (el) => el.child(statusBadge(t, hStatus, true)))
       .child(`+${extraCount}`)
-      .child(div().text_size(9).text_color(t.dim).child("▾"));
+      .child(div().text_size(9).text_color(isHiddenBlocked ? t.blocked : t.dim).child("▾"));
+  };
 
   const tabAreaChildren = [];
   let pinnedOverflowBtn = null;
   const canShowAllMachinesInline =
-    !isMultiMachine || (tileWidthPx >= 260 + machineGroups.length * 195 && totalPillBudget >= machineGroups.length);
+    !isMultiMachine || (availableStripPx >= machineGroups.length * 175 && totalPillBudget >= machineGroups.length);
 
   if (isMultiMachine && canShowAllMachinesInline) {
-    // Water-fill pill budget across machines so smaller machines never starve larger ones
+    // Fit as many tabs across merged machines as actually fit in availableStripPx (only overflow when out of space)
     const activeGroupIdx = machineGroups.findIndex((mg) => mg.items.some((it) => it.terminal === p.terminal));
-    const caps = distributeMachinePillBudgets(
-      machineGroups.map((mg) => mg.items.length),
-      totalPillBudget,
-      activeGroupIdx,
+    const groupMeta = machineGroups.map((mg) => {
+      const counts = new Map();
+      for (const it of mg.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
+      return {
+        counts,
+        spec: {
+          labelLen: mg.label.length,
+          items: mg.items.map((it) => pillDescriptor(it, counts, Math.min(12, maxLabelLen))),
+        },
+      };
+    });
+    const caps = fitTabBudgetsForWidth(
+      availableStripPx,
+      groupMeta.map((m) => m.spec),
+      { activeGroupIdx, showElapsed },
     );
     machineGroups.forEach((mg, gIdx) => {
       if (gIdx > 0) tabAreaChildren.push(div().w(1).h(12).flex_none().bg(t.border));
-      const counts = new Map();
-      for (const it of mg.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
+      const { counts } = groupMeta[gIdx];
       const { shown, extra } = pickVisibleItems(mg.items, caps[gIdx] ?? 1);
       tabAreaChildren.push(
         h_flex()
@@ -2669,17 +2770,27 @@ function renderCardHeader(view, p) {
             extra,
             `${extra} more ${extra === 1 ? "tab" : "tabs"} on ${mg.label}`,
             mg.machine || "__local__",
+            hiddenUrgentStatus(mg.items, shown),
           ),
         );
       }
     });
   } else if (isMultiMachine) {
-    // Narrow merged tile: show active machine + active tab cleanly and pin unified +N ▾ outside overflow_hidden
+    // Narrow merged tile: show active machine + tabs that fit cleanly and pin unified +N ▾ outside overflow_hidden
     const activeGroupIdx = machineGroups.findIndex((mg) => mg.items.some((it) => it.terminal === p.terminal));
     const activeGroup = machineGroups[activeGroupIdx >= 0 ? activeGroupIdx : 0];
     const counts = new Map();
     for (const it of activeGroup.items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
-    const { shown } = pickVisibleItems(activeGroup.items, Math.min(activeGroup.items.length, totalPillBudget));
+    const activeStripAvail = Math.max(
+      70,
+      availableStripPx - 48 - (compactTile ? 0 : 22 + Math.ceil(activeGroup.label.length * 6.8)),
+    );
+    const [activeCap] = fitTabBudgetsForWidth(
+      activeStripAvail,
+      [{ labelLen: 0, items: activeGroup.items.map((it) => pillDescriptor(it, counts, Math.min(12, maxLabelLen))) }],
+      { activeGroupIdx: 0, showElapsed, overflowBtnPx: 0 },
+    );
+    const { shown } = pickVisibleItems(activeGroup.items, activeCap ?? 1);
     if (!compactTile) {
       tabAreaChildren.push(
         h_flex()
@@ -2702,12 +2813,18 @@ function renderCardHeader(view, p) {
         extraTotal,
         `${extraTotal} more ${extraTotal === 1 ? "tab" : "tabs"} across ${machineGroups.map((g) => g.label).join(", ")}`,
         null,
+        hiddenUrgentStatus(items, shown),
       );
     }
   } else {
     const counts = new Map();
     for (const it of items) counts.set(it.tabName, (counts.get(it.tabName) ?? 0) + 1);
-    const { shown, extra } = pickVisibleItems(items, totalPillBudget);
+    const [singleCap] = fitTabBudgetsForWidth(
+      availableStripPx,
+      [{ labelLen: 0, items: items.map((it) => pillDescriptor(it, counts, maxLabelLen)) }],
+      { activeGroupIdx: 0, showElapsed },
+    );
+    const { shown, extra } = pickVisibleItems(items, singleCap ?? 1);
     for (let i = 0; i < shown.length; i++) {
       tabAreaChildren.push(renderTabPill(shown[i], `wall-pill-${slotIdx}-${i}`, counts, maxLabelLen, showElapsed));
     }
@@ -2717,11 +2834,11 @@ function renderCardHeader(view, p) {
         extra,
         `${extra} more ${extra === 1 ? "tab" : "tabs"} in this space`,
         null,
+        hiddenUrgentStatus(items, shown),
       );
     }
   }
 
-  const displayName = primarySpace?.name ?? slotObj.name ?? p.spaceId;
   // Kept outside the overflow_hidden pill strip so "+" NEVER gets clipped on narrow tiles
   const targetNewTabSpaceId = activeItem?.spaceId ?? primarySpace?.id ?? p.spaceId;
   const newTabBtn = h_flex()
@@ -5630,37 +5747,209 @@ function renderTabListPopup(p) {
             .child(wallIcon("close", 11)),
         ),
     )
-    .child(v_flex().max_h(360).gap(2).overflow_y_scrollbar().children(rows));
+    .child(v_flex().max_h(340).gap(2).overflow_y_scrollbar().children(rows))
+    .child(
+      h_flex()
+        .pt(6)
+        .border_t(1)
+        .border_color(t.border)
+        .items_center()
+        .justify_between()
+        .child(div().text_size(10.5).text_color(t.dim).child("Right-click a tab for menu"))
+        .child(
+          h_flex()
+            .id("wall-tl-newtab")
+            .h(24)
+            .px(8)
+            .gap(4)
+            .rounded(6)
+            .bg(withAlpha(t.accent, "1c"))
+            .items_center()
+            .cursor_pointer()
+            .text_size(11.5)
+            .font_medium()
+            .text_color(t.accent)
+            .hover((s) => s.bg(withAlpha(t.accent, "30")))
+            .on_mouse_down("left", stop)
+            .on_click(() =>
+              attempt(() => {
+                const activeIt = items.find((i) => i.terminal === slotObj.terminal) ?? items[0];
+                const targetSpaceId = activeIt?.spaceId ?? primarySpace?.id ?? slotObj.spaceId;
+                closeOverlay(p.overlay);
+                openNewTabMenu(slotIdx, targetSpaceId);
+              }),
+            )
+            .child(wallIcon("plus", 11))
+            .child("New tab"),
+        ),
+    );
 }
 
-function renderLoungeListPopup(p) {
-  const t = theme();
-  const dark = isDarkHex(t.background);
-  const prefs = getPrefs();
-  const sp = spaces();
-  const ag = agents();
-  const f = focused();
-  const now = Date.now();
+function computeQuickJumpMatches(query, { sp, ps, ag, labels }) {
   const spaceById = new Map(sp.map((s) => [s.id, s]));
-  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
   const spaceOrder = new Map(sp.map((s, i) => [s.id, i]));
+  const tabById = new Map();
+  for (const s of sp) {
+    for (const tab of s.tabs ?? []) {
+      if (tab?.id) tabById.set(tab.id, tab);
+    }
+  }
+  const paneByTerm = new Map();
+  for (const pn of ps) {
+    if (pn?.terminal) paneByTerm.set(pn.terminal, pn);
+  }
   const rank = (st) => (st === "blocked" ? 0 : st === "done" ? 1 : st === "working" ? 2 : 3);
-  const sorted = [...ag].sort((a, b) => {
+  const sortedAgents = [...ag].sort((a, b) => {
     const rd = rank(a.status) - rank(b.status);
     if (rd !== 0) return rd;
     return (spaceOrder.get(a.space) ?? 999) - (spaceOrder.get(b.space) ?? 999);
   });
 
-  const rows = sorted.map((agent, idx) => {
+  const entries = [];
+  const seenTerms = new Set();
+
+  for (const agent of sortedAgents) {
     const space = spaceById.get(agent.space);
-    const { breed } = spaceColorInfo(space ?? { id: agent.space, name: agent.space_name });
     const tag = labels.get(agent.address);
     const spaceName = space?.name ?? agent.space_name ?? "space";
-    const name = tag?.name || spaceName;
-    const elapsed = formatElapsed(agent.since, now);
-    const isFocused = f?.terminal === agent.address;
-    const isBlocked = agent.status === "blocked";
-    const isRemote = Boolean(space?.machine || String(agent.address || "").includes("/"));
+    const pn = paneByTerm.get(agent.address);
+    const tab = tabById.get(agent.tab || pn?.tab);
+    const explicitTabName = tab?.named && tab?.name ? String(tab.name).trim() : "";
+    const name = tag?.name || explicitTabName || spaceName;
+    if (agent.address) seenTerms.add(agent.address);
+    entries.push({
+      kind: "agent",
+      key: `ag:${agent.address}`,
+      name,
+      tabName: explicitTabName,
+      spaceName,
+      info: tag?.info || "",
+      avatar: tag?.avatar || "",
+      machine: machineLabel(space?.machine),
+      rawMachine: space?.machine || null,
+      program: agent.program?.name || agent.app || "",
+      title: agent.title || pn?.title || "",
+      status: agent.status ?? null,
+      since: agent.since ?? null,
+      terminal: agent.address,
+      spaceId: agent.space,
+      space,
+      agent,
+    });
+  }
+
+  // When searching, also surface shell tabs & spaces so Quick Jump reaches everything in 1 keystroke
+  if (query.length > 0) {
+    for (const space of sp) {
+      const items = terminalsForGroup([space], ps, ag).map((it) => labelTab(it, labels));
+      if (!items.length) continue;
+      const lead = leadTerminalForGroup([space], ps, ag);
+      entries.push({
+        kind: "space",
+        key: `sp:${space.id}`,
+        name: space.name,
+        tabName: "",
+        spaceName: space.name,
+        info: `${items.length} ${items.length === 1 ? "tab" : "tabs"}`,
+        avatar: "",
+        machine: machineLabel(space.machine),
+        rawMachine: space.machine || null,
+        program: "",
+        title: space.folder || "",
+        status: groupUrgentStatus([space], items),
+        since: null,
+        terminal: lead,
+        spaceId: space.id,
+        space,
+        agent: null,
+      });
+      for (const it of items) {
+        if (!it.terminal || seenTerms.has(it.terminal)) continue;
+        seenTerms.add(it.terminal);
+        entries.push({
+          kind: "tab",
+          key: `tb:${it.terminal}`,
+          name: it.tabName,
+          tabName: it.named ? it.tabName : "",
+          spaceName: space.name,
+          info: it.title || "",
+          avatar: labels.get(it.terminal)?.avatar || "",
+          machine: machineLabel(space.machine),
+          rawMachine: space.machine || null,
+          program: it.program?.name || "",
+          title: it.title || "",
+          status: it.status ?? null,
+          since: it.since ?? null,
+          terminal: it.terminal,
+          spaceId: space.id,
+          space,
+          agent: null,
+        });
+      }
+    }
+  }
+
+  return filterQuickJumpItems(entries, query);
+}
+
+function renderLoungeListPopup(view, p) {
+  const t = theme();
+  const dark = isDarkHex(t.background);
+  const prefs = getPrefs();
+  const sp = spaces();
+  const ps = panes();
+  const ag = agents();
+  const f = focused();
+  const now = Date.now();
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+  const query = readInputDraft(view?.quickJumpInput).trim();
+  const filtered = computeQuickJumpMatches(query, { sp, ps, ag, labels });
+  const clampedIdx = filtered.length ? Math.max(0, Math.min(view?.quickJumpIdx ?? 0, filtered.length - 1)) : 0;
+
+  const activateEntry = (entry) => {
+    if (!entry) return;
+    closeOverlay(p.overlay);
+    if (entry.agent) {
+      jumpToAgent(entry.agent);
+      return;
+    }
+    if (entry.terminal && entry.spaceId) {
+      jumpToAgent({ address: entry.terminal, space: entry.spaceId });
+    }
+  };
+
+  if (view) {
+    view._quickJumpCount = filtered.length;
+    // Resolve live query & index on submit so rapid type+Enter before redraw never jumps to a stale row
+    view._commitQuickJump = () => {
+      const liveQuery = readInputDraft(view.quickJumpInput).trim();
+      const liveLabels = wallLabels(shared("names.hidden") ? [] : terminals());
+      const liveMatches = computeQuickJumpMatches(liveQuery, {
+        sp: spaces(),
+        ps: panes(),
+        ag: agents(),
+        labels: liveLabels,
+      });
+      if (!liveMatches.length) return;
+      const liveIdx = Math.max(0, Math.min(view.quickJumpIdx ?? 0, liveMatches.length - 1));
+      activateEntry(liveMatches[liveIdx]);
+    };
+  }
+
+  const rows = filtered.map((entry, idx) => {
+    const { breed } = spaceColorInfo(entry.space ?? { id: entry.spaceId, name: entry.spaceName });
+    const elapsed = entry.since ? formatElapsed(entry.since, now) : "";
+    const isFocused = Boolean(entry.terminal && f?.terminal === entry.terminal);
+    const isHighlighted = idx === clampedIdx && (query.length > 0 || (view?.quickJumpIdx ?? 0) > 0 || Boolean(p.quickJump));
+    const isBlocked = entry.status === "blocked";
+    const isRemote = Boolean(entry.rawMachine || String(entry.terminal || "").includes("/"));
+
+    const leadEl =
+      entry.kind === "tab"
+        ? programIcon(t, { name: entry.program }) ?? statusBadge(t, entry.status, true)
+        : prefs.cats
+          ? companionAvatarEl(breed, entry.status, 20, { pack: prefs.pack, avatarLabel: entry.avatar, isRemote })
+          : statusBadge(t, entry.status, true);
 
     return h_flex()
       .id(`wall-ll-${idx}`)
@@ -5671,22 +5960,14 @@ function renderLoungeListPopup(p) {
       .rounded(6)
       .items_center()
       .cursor_pointer()
-      .when(isBlocked, (el) => el.bg(withAlpha(t.blocked, "18")))
-      .when(!isBlocked && isFocused, (el) => el.bg(t.selected))
+      .when(isHighlighted, (el) => el.bg(t.selected).border(1).border_color(withAlpha(t.accent, "55")))
+      .when(!isHighlighted && isBlocked, (el) => el.bg(withAlpha(t.blocked, "18")))
+      .when(!isHighlighted && !isBlocked && isFocused, (el) => el.bg(t.hover))
       .hover((s) => s.bg(t.hover))
-      .tooltip(`${[tag?.name, spaceName, tag?.info].filter(Boolean).join(" · ")} (${machineLabel(space?.machine)})`)
+      .tooltip(`${[entry.name, entry.spaceName, entry.info].filter(Boolean).join(" · ")} (${entry.machine})`)
       .on_mouse_down("left", stop)
-      .on_click(() =>
-        attempt(() => {
-          closeOverlay(p.overlay);
-          jumpToAgent(agent);
-        }),
-      )
-      .child(
-        prefs.cats
-          ? companionAvatarEl(breed, agent.status, 20, { pack: prefs.pack, avatarLabel: tag?.avatar || "", isRemote })
-          : statusBadge(t, agent.status, true),
-      )
+      .on_click(() => attempt(() => activateEntry(entry)))
+      .when(Boolean(leadEl), (el) => el.child(leadEl))
       .child(
         v_flex()
           .flex_1()
@@ -5701,19 +5982,49 @@ function renderLoungeListPopup(p) {
                   .text_size(12)
                   .font_medium()
                   .text_color(isBlocked ? t.blocked : t.foreground)
-                  .child(name),
+                  .child(entry.name),
               )
-              .when(Boolean(tag?.name && spaceName && tag.name !== spaceName), (el) =>
-                el.child(div().text_size(10.5).text_color(t.dim).truncate().child(`· ${spaceName}`)),
+              .when(Boolean(entry.spaceName && entry.name !== entry.spaceName), (el) =>
+                el.child(div().text_size(10.5).text_color(t.dim).truncate().child(`· ${entry.spaceName}`)),
+              )
+              .when(entry.kind === "space", (el) =>
+                el.child(div().text_size(10).px(4).py(1).rounded(4).bg(t.raised).text_color(t.dim).child("space")),
               ),
           ),
       )
-      .when(Boolean(space?.machine), (el) => el.child(machineChip(space.machine, dark, true)))
-      .when(Boolean(elapsed), (el) => el.child(div().text_size(10.5).text_color(t.dim).flex_none().child(elapsed)));
+      .when(Boolean(entry.rawMachine), (el) => el.child(machineChip(entry.rawMachine, dark, true)))
+      .when(Boolean(elapsed), (el) => el.child(div().text_size(10.5).text_color(t.dim).flex_none().child(elapsed)))
+      .when(isHighlighted, (el) => el.child(div().text_size(10).text_color(t.accent).flex_none().child("↵")));
   });
+
+  const titleText = p.quickJump
+    ? `Quick Jump · ${ag.length} live`
+    : `${packMeta(prefs.pack).dockTitle} · ${ag.length} live`;
 
   return v_flex()
     .id("space-wall-lounge-list")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          closeOverlay(p.overlay);
+          return;
+        }
+        if (e.key === "down" || e.key === "arrowdown") {
+          keyCx.stop_propagation();
+          const n = Math.max(1, view._quickJumpCount || 1);
+          view.quickJumpIdx = ((view.quickJumpIdx ?? 0) + 1) % n;
+          keyCx.notify();
+          return;
+        }
+        if (e.key === "up" || e.key === "arrowup") {
+          keyCx.stop_propagation();
+          const n = Math.max(1, view._quickJumpCount || 1);
+          view.quickJumpIdx = (((view.quickJumpIdx ?? 0) - 1) % n + n) % n;
+          keyCx.notify();
+        }
+      }),
+    )
     .w_full()
     .bg(t.popover)
     .p(10)
@@ -5725,13 +6036,7 @@ function renderLoungeListPopup(p) {
         .pb(4)
         .border_b(1)
         .border_color(t.border)
-        .child(
-          div()
-            .text_size(12.5)
-            .font_semibold()
-            .text_color(t.foreground)
-            .child(`${packMeta(prefs.pack).dockTitle} · ${ag.length} live`),
-        )
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(titleText))
         .child(
           h_flex()
             .id("wall-ll-close")
@@ -5747,13 +6052,48 @@ function renderLoungeListPopup(p) {
             .child(wallIcon("close", 11)),
         ),
     )
+    .when(Boolean(view?.quickJumpInput), (el) =>
+      el.child(
+        h_flex()
+          .w_full()
+          .h(28)
+          .px(6)
+          .rounded(6)
+          .bg(t.raised)
+          .border(1)
+          .border_color(t.border)
+          .items_center()
+          .child(Input.new(view.quickJumpInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground)),
+      ),
+    )
     .child(
       v_flex()
-        .max_h(360)
+        .max_h(330)
         .gap(2)
         .overflow_y_scrollbar()
         .children(rows)
-        .when(!rows.length, (el) => el.child(div().px(6).py(8).text_size(11).text_color(t.dim).child("No live agents right now."))),
+        .when(!rows.length, (el) =>
+          el.child(
+            div()
+              .px(6)
+              .py(10)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(query ? `No matches for "${query}"` : "No live agents right now."),
+          ),
+        ),
+    )
+    .child(
+      h_flex()
+        .pt(4)
+        .border_t(1)
+        .border_color(t.border)
+        .items_center()
+        .justify_between()
+        .child(div().text_size(10).text_color(t.dim).child("↑↓ navigate · Enter jump · Esc close"))
+        .when(query.length > 0, (el) =>
+          el.child(div().text_size(10).text_color(t.dim).child(`${filtered.length} ${filtered.length === 1 ? "match" : "matches"}`)),
+        ),
     );
 }
 
@@ -5813,7 +6153,24 @@ export default class SpaceWall extends View {
       this.handle = cx.focus_handle();
       return;
     }
-    if (p.viewMenu || p.tabList || p.loungeList) {
+    if (p.loungeList) {
+      if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
+      this.quickJumpIdx = 0;
+      this._quickJumpCount = 0;
+      this.quickJumpInput = InputState.new({ placeholder: "Jump to agent, tab, or space…" });
+      this.quickJumpInput.on("change", (_e, eventCx) => {
+        this.quickJumpIdx = 0;
+        eventCx.notify();
+      });
+      this.quickJumpInput.on("submit", () => attempt(() => this._commitQuickJump?.()));
+      this.quickJumpInput.focus();
+      cx.timer.after(150, () => {
+        if (this.quickJumpInput) this.quickJumpInput.focus();
+      });
+      this.handle = cx.focus_handle();
+      return;
+    }
+    if (p.viewMenu || p.tabList) {
       if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
       return;
     }
@@ -5936,7 +6293,7 @@ export default class SpaceWall extends View {
     if (p.presets) return renderPresetsPopup(this, p);
     if (p.viewMenu) return renderViewPopup(p);
     if (p.tabList) return renderTabListPopup(p);
-    if (p.loungeList) return renderLoungeListPopup(p);
+    if (p.loungeList) return renderLoungeListPopup(this, p);
     if (p.lounge) return renderCatLounge();
     if (p.picker) return renderSpacePicker(this, p);
     if (p.newTab) return renderNewTabMenu(this, p);

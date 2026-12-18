@@ -2265,10 +2265,110 @@ export function nextAttentionTarget(agentList, currentTerminal) {
 export function pillBudgetForWidth(tileWidthPx, { merged = false, remoteChip = false } = {}) {
   const width = Number(tileWidthPx);
   if (!Number.isFinite(width) || width <= 0) return merged ? 4 : 4;
-  const reserved = (merged ? 300 : 270) + (remoteChip ? 52 : 0);
+  const reserved = (merged ? 300 : 250) + (remoteChip ? 52 : 0);
   const avail = Math.max(0, width - reserved);
-  const perPill = merged ? 116 : 128;
-  return Math.max(1, Math.min(8, Math.floor(avail / perPill) || 1));
+  const perPill = merged ? 104 : 108;
+  return Math.max(1, Math.min(24, Math.floor(avail / perPill) || 1));
+}
+
+/**
+ * Estimate a single tab pill's rendered pixel width (including inter-pill gap) from its label length.
+ */
+export function estimateTabPillWidth(labelLen, { selected = false, showElapsed = false, hasClose = false } = {}) {
+  const chars = Math.max(1, Math.min(18, Math.trunc(Number(labelLen) || 4)));
+  return Math.ceil(48 + chars * 7.2 + (selected && showElapsed ? 28 : 0) + (hasClose ? 18 : 0));
+}
+
+/**
+ * Compute per-group visible tab caps from actual available strip width so tiles only collapse
+ * into `+N ▾` overflow when horizontal space actually runs out.
+ */
+export function fitTabBudgetsForWidth(availablePx, groups, { activeGroupIdx = -1, showElapsed = false, overflowBtnPx = 48 } = {}) {
+  const list = Array.isArray(groups) ? groups : [];
+  if (!list.length) return [];
+  const avail = Math.max(0, Number(availablePx) || 0);
+  const multi = list.length > 1;
+  const groupChromePx = (g, idx) => {
+    if (!multi) return 0;
+    const lbl = Math.max(2, Math.min(14, Math.trunc(Number(g?.labelLen) || 5)));
+    return (idx > 0 ? 9 : 0) + 18 + Math.ceil(lbl * 6.8) + 8;
+  };
+  const pillWidths = list.map((g) =>
+    (g?.items ?? []).map((it) =>
+      estimateTabPillWidth(it?.labelLen ?? 6, {
+        selected: Boolean(it?.selected),
+        showElapsed,
+        hasClose: Boolean(it?.hasClose),
+      }),
+    ),
+  );
+
+  let totalAll = 0;
+  for (let i = 0; i < list.length; i++) {
+    totalAll += groupChromePx(list[i], i);
+    for (const w of pillWidths[i]) totalAll += w;
+  }
+  if (totalAll <= avail) return list.map((g) => (g?.items ?? []).length);
+
+  const sizes = pillWidths.map((ws) => ws.length);
+  const alloc = sizes.map((n) => (n > 0 ? 1 : 0));
+
+  const costFor = (counts) => {
+    let total = 0;
+    for (let i = 0; i < list.length; i++) {
+      total += groupChromePx(list[i], i);
+      const ws = pillWidths[i];
+      const cap = counts[i];
+      if (!ws.length || cap <= 0) continue;
+      if (cap >= ws.length) {
+        for (const w of ws) total += w;
+      } else {
+        const activeIdx = (list[i]?.items ?? []).findIndex((it) => it?.selected);
+        if (activeIdx >= cap) {
+          for (let j = 0; j < cap - 1; j++) total += ws[j];
+          total += ws[activeIdx];
+        } else {
+          for (let j = 0; j < cap; j++) total += ws[j];
+        }
+        total += overflowBtnPx;
+      }
+    }
+    return total;
+  };
+
+  for (;;) {
+    let best = -1;
+    for (let i = 0; i < sizes.length; i++) {
+      if (alloc[i] >= sizes[i]) continue;
+      if (
+        best < 0 ||
+        alloc[i] < alloc[best] ||
+        (alloc[i] === alloc[best] && i === activeGroupIdx && best !== activeGroupIdx)
+      ) {
+        best = i;
+      }
+    }
+    if (best < 0) break;
+    const trial = [...alloc];
+    trial[best] += 1;
+    if (costFor(trial) <= avail) {
+      alloc[best] += 1;
+    } else {
+      let fittedOther = false;
+      for (let i = 0; i < sizes.length; i++) {
+        if (i === best || alloc[i] >= sizes[i]) continue;
+        const alt = [...alloc];
+        alt[i] += 1;
+        if (costFor(alt) <= avail) {
+          alloc[i] += 1;
+          fittedOther = true;
+          break;
+        }
+      }
+      if (!fittedOther) break;
+    }
+  }
+  return alloc;
 }
 
 /**
@@ -2298,6 +2398,103 @@ export function distributeMachinePillBudgets(groupSizes, totalBudget, activeGrou
     used += 1;
   }
   return alloc;
+}
+
+/**
+ * Summarize the highest-priority status among tabs hidden behind a tile's `+N ▾` overflow pill.
+ * Priority: blocked > done > working > null.
+ */
+export function hiddenUrgentStatus(allItems, shownItems = []) {
+  const shownSet = new Set((shownItems ?? []).map((it) => it?.terminal).filter(Boolean));
+  let blocked = 0;
+  let done = 0;
+  let working = 0;
+  let hiddenCount = 0;
+  for (const it of allItems ?? []) {
+    if (!it || (it.terminal && shownSet.has(it.terminal))) continue;
+    hiddenCount += 1;
+    if (it.status === "blocked") blocked += 1;
+    else if (it.status === "done") done += 1;
+    else if (it.status === "working") working += 1;
+  }
+  const status = blocked > 0 ? "blocked" : done > 0 ? "done" : working > 0 ? "working" : null;
+  return { status, blocked, done, working, hiddenCount };
+}
+
+/**
+ * Step forward (+1) or backward (-1) through a tile's ordered tab list with wraparound.
+ */
+export function cycleSlotTerminal(items, currentTerminal, delta = 1) {
+  const list = (items ?? []).filter((it) => it?.terminal);
+  if (!list.length) return null;
+  if (list.length === 1) return list[0].terminal;
+  const step = Math.trunc(Number(delta) || 1) || 1;
+  const idx = list.findIndex((it) => it.terminal === currentTerminal);
+  if (idx < 0) return step >= 0 ? list[0].terminal : list[list.length - 1].terminal;
+  const nextIdx = (((idx + step) % list.length) + list.length) % list.length;
+  return list[nextIdx].terminal;
+}
+
+/**
+ * Filter and rank Quick Jump entries (agents, tabs, spaces) against a multi-token query.
+ * Every whitespace-separated token must match at least one searchable field.
+ */
+export function filterQuickJumpItems(entries, query = "") {
+  const list = Array.isArray(entries) ? entries : [];
+  const raw = String(query ?? "").trim().toLowerCase();
+  if (!raw) return [...list];
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [...list];
+
+  const statusRank = (st) => (st === "blocked" ? 0 : st === "done" ? 1 : st === "working" ? 2 : st === "idle" ? 3 : 4);
+  const kindRank = (k) => (k === "agent" ? 0 : k === "space" ? 1 : 2);
+  const scored = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry) continue;
+    const name = String(entry.name || "").toLowerCase();
+    const tabName = String(entry.tabName || "").toLowerCase();
+    const spaceName = String(entry.spaceName || "").toLowerCase();
+    const info = String(entry.info || "").toLowerCase();
+    const machine = String(entry.machine || "").toLowerCase();
+    const program = String(entry.program || "").toLowerCase();
+    const title = String(entry.title || "").toLowerCase();
+    const status = String(entry.status === "blocked" ? "blocked needs you" : entry.status || "").toLowerCase();
+    const haystack = `${name} ${tabName} ${spaceName} ${info} ${machine} ${program} ${title} ${status}`;
+
+    let score = 0;
+    let matched = true;
+    for (const tok of tokens) {
+      if (!haystack.includes(tok)) {
+        matched = false;
+        break;
+      }
+      if (name === tok || (tabName && tabName === tok)) score += 120;
+      else if (spaceName === tok) score += 95;
+      else if (name.startsWith(tok) || (tabName && tabName.startsWith(tok))) score += 75;
+      else if (spaceName.startsWith(tok)) score += 55;
+      else if (name.includes(tok) || (tabName && tabName.includes(tok))) score += 40;
+      else if (spaceName.includes(tok)) score += 32;
+      else if (machine.startsWith(tok)) score += 28;
+      else if (info.includes(tok) || program.includes(tok) || status.includes(tok)) score += 22;
+      else score += 12;
+    }
+    if (!matched) continue;
+    if (name === raw || (tabName && tabName === raw)) score += 80;
+    else if (name.startsWith(raw) || (tabName && tabName.startsWith(raw))) score += 40;
+    scored.push({ entry, score, idx: i });
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const kr = kindRank(a.entry.kind) - kindRank(b.entry.kind);
+    if (kr !== 0) return kr;
+    const sr = statusRank(a.entry.status) - statusRank(b.entry.status);
+    if (sr !== 0) return sr;
+    return a.idx - b.idx;
+  });
+  return scored.map((s) => s.entry);
 }
 
 /**
