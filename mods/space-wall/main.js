@@ -883,11 +883,13 @@ function selectInitialSlots(mode, f, prefs) {
   if (mode === "space" || mode === "all") {
     return ag.filter((a) => mode === "all" || a.space === f?.space).map((a) => terminalSlot(a.space, a.address));
   }
+  const fillToTarget = prefs.density === "2x2" || prefs.density === "3x2";
   const slots = buildSpaceSlots(sp, ps, ag, {
     filter: prefs.filter,
     maxTiles: densityMaxTiles(prefs.density),
     activeSpaceId: f?.space ?? null,
     mergeByName: prefs.merge,
+    fillToTarget,
   });
   if (prefs.density === "focus" && f?.space) {
     const idx = slots.findIndex((s) => slotOwnsSpace(s, f.space));
@@ -5223,8 +5225,8 @@ function renderPresetsPopup(view, p) {
         .border(1)
         .border_color(t.border)
         .child(modePill("wall-d-auto", "Auto", !isCustom && prefs.density === "auto", "auto", "Show all matching spaces"))
-        .child(modePill("wall-d-4", "2×2", !isCustom && prefs.density === "2x2", "2x2", "4 roomy tiles"))
-        .child(modePill("wall-d-6", "3×2", !isCustom && prefs.density === "3x2", "3x2", "6 tiles max"))
+        .child(modePill("wall-d-4", "2×2", !isCustom && prefs.density === "2x2", "2x2", "4-tile 2×2 grid"))
+        .child(modePill("wall-d-6", "3×2", !isCustom && prefs.density === "3x2", "3x2", "6-tile 3×2 grid"))
         .child(modePill("wall-d-focus", "Focus", !isCustom && prefs.density === "focus", "focus", "Hero left tile + side stack")),
     )
     // 2. Saved Presets (with calm empty state + scrollable cap so footer never clips)

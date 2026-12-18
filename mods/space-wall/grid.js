@@ -598,7 +598,7 @@ export function buildSpaceSlots(
   spaceList,
   paneList,
   agentList,
-  { filter = "agents", maxTiles = null, activeSpaceId = null, mergeByName = false } = {},
+  { filter = "agents", maxTiles = null, activeSpaceId = null, mergeByName = false, fillToTarget = false } = {},
 ) {
   const groups = groupSpacesForWall(spaceList, { mergeByName });
   const all = [];
@@ -633,7 +633,22 @@ export function buildSpaceSlots(
     const keepKeys = new Set(byPriority.slice(0, maxTiles).map((s) => s.key));
     chosen = chosen.filter((s) => keepKeys.has(s.key));
   }
-  return chosen.map((c) => c.slot);
+  const result = chosen.map((c) => c.slot);
+  if (fillToTarget && maxTiles && result.length < maxTiles) {
+    // 1. Auto-fill remaining slots with other live spaces (e.g. off-wall shell spaces in Agent spaces mode)
+    const usedKeys = new Set(chosen.map((c) => c.key));
+    for (const item of all) {
+      if (result.length >= maxTiles) break;
+      if (usedKeys.has(item.key)) continue;
+      usedKeys.add(item.key);
+      result.push(item.slot);
+    }
+    // 2. If total live spaces still fall short of the explicit grid size, pad with inline Empty Tiles
+    while (result.length < maxTiles) {
+      result.push(makeEmptySlot(result));
+    }
+  }
+  return result;
 }
 
 /** Back-compat helper returning just terminal addresses. */

@@ -1449,3 +1449,39 @@ test("fitTabBudgetsForWidth shows all tabs whenever space permits and only overf
   assert.ok(tight[0] >= 2 && tight[0] < 5);
   assert.ok(estimateTabPillWidth(5, { selected: true, showElapsed: true }) > estimateTabPillWidth(5));
 });
+
+test("buildSpaceSlots with fillToTarget auto-fills off-wall spaces first and pads remaining slots with empty tiles", () => {
+  const sp = [
+    { id: "s1", name: "alpha", tabs: [{ id: "tb1", index: 1, name: "1", active: true }] },
+    { id: "s2", name: "beta", tabs: [{ id: "tb2", index: 1, name: "1", active: true }] },
+    { id: "s3", name: "shell-a", tabs: [{ id: "tb3", index: 1, name: "1", active: true }] },
+    { id: "s4", name: "shell-b", tabs: [{ id: "tb4", index: 1, name: "1", active: true }] },
+  ];
+  const ps = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb2", terminal: "t2" },
+    { pane: "p3", tab: "tb3", terminal: "t3" },
+    { pane: "p4", tab: "tb4", terminal: "t4" },
+  ];
+  const ag = [
+    { address: "t1", space: "s1", status: "working" },
+    { address: "t2", space: "s2", status: "idle" },
+  ];
+
+  // Without fillToTarget (Auto mode): strictly returns the 2 agent spaces
+  const autoSlots = buildSpaceSlots(sp, ps, ag, { filter: "agents", maxTiles: 6, fillToTarget: false });
+  assert.deepEqual(autoSlots.map((s) => s.spaceId), ["s1", "s2"]);
+
+  // With fillToTarget (explicit 2x2): 2 agent spaces + 2 off-wall shell spaces = 4 live tiles
+  const grid4 = buildSpaceSlots(sp, ps, ag, { filter: "agents", maxTiles: 4, fillToTarget: true });
+  assert.deepEqual(grid4.map((s) => s.spaceId), ["s1", "s2", "s3", "s4"]);
+  assert.equal(grid4.filter((s) => s.empty).length, 0);
+
+  // With fillToTarget (explicit 3x2): 2 agent spaces + 2 shell spaces + 2 inline Empty Tiles = 6 tiles
+  const grid6 = buildSpaceSlots(sp, ps, ag, { filter: "agents", maxTiles: 6, fillToTarget: true });
+  assert.equal(grid6.length, 6);
+  assert.deepEqual(grid6.slice(0, 4).map((s) => s.spaceId), ["s1", "s2", "s3", "s4"]);
+  assert.equal(grid6[4].empty, true);
+  assert.equal(grid6[5].empty, true);
+  assert.notEqual(grid6[4].key, grid6[5].key);
+});
