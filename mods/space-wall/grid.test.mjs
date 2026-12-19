@@ -5,15 +5,19 @@ import {
   MAX_SPLIT_DEPTH,
   WALL_TEMPLATES,
   applySpaceSwap,
+  assignJumpHints,
   breedForColor,
+  buildCompareState,
   buildSpaceSlots,
   buildSplitTreeFromSlots,
   buildTemplateWall,
   buildTreeFromLayoutSpec,
+  buildVisitState,
   catStateFor,
   clampFontSize,
   columnsFor,
   compressPixelRuns,
+  computeSinceYouLeft,
   computeTreeRects,
   contrastTextOn,
   createWallSnapshot,
@@ -24,6 +28,7 @@ import {
   distributeMachinePillBudgets,
   equalizeSplitTree,
   estimateTabPillWidth,
+  evaluateAgentTriage,
   extractNodeWeights,
   extractZeroPxMods,
   filterQuickJumpItems,
@@ -52,6 +57,7 @@ import {
   machineLabel,
   makeEmptySlot,
   makeSpawnedSpaceSlot,
+  matchConstellation,
   maxJsonDepth,
   mergeSeamBranch,
   moveLeafInTree,
@@ -60,12 +66,14 @@ import {
   normalizeDensity,
   normalizePack,
   packMeta,
+  parseMayorCommand,
   parseWallCommand,
   pickOuterPlusHostSeams,
   pickSpaceTerminals,
   pickThemeName,
   pillBudgetForWidth,
   promoteToHero,
+  pushFocusHistory,
   reconcileSlots,
   reconcileSplitTree,
   removeLeafInTree,
@@ -73,13 +81,17 @@ import {
   replaceLeafSlotKey,
   resizeTreePair,
   resolveCompanionAvatar,
+  resolveMachineVitals,
+  resolveQuickJumpSelection,
   resolveSnapshotToLive,
   resolveSpaceSpecList,
+  resolveTerminalTelemetry,
   rowSizes,
   sanitizeAvatarPath,
   selectStageFrame,
   slotOwnsSpace,
   splitTreeDepth,
+  stepFocusHistory,
   suggestUniqueSpaceName,
   summarizeQuotaBadges,
   swapRunSiblings,
@@ -1583,4 +1595,138 @@ test("compressPixelRuns merges contiguous same-color cells", () => {
     { color: null, len: 2 },
     { color: "#fde047", len: 1 },
   ]);
+});
+
+test("resolveQuickJumpSelection sticks to entry.key across live reorders and detects disappearance", () => {
+  const before = [{ key: "ag:t1" }, { key: "ag:t2" }, { key: "ag:t3" }];
+  const reordered = [{ key: "ag:t3" }, { key: "ag:t1" }, { key: "ag:t2" }];
+  const stuck = resolveQuickJumpSelection(reordered, "ag:t2", 1);
+  assert.equal(stuck.index, 2);
+  assert.equal(stuck.key, "ag:t2");
+  assert.equal(stuck.disappeared, false);
+
+  const gone = resolveQuickJumpSelection([{ key: "ag:t3" }, { key: "ag:t1" }], "ag:t2", 1);
+  assert.equal(gone.disappeared, true);
+  assert.equal(gone.index, 1);
+  assert.equal(gone.key, "ag:t1");
+});
+
+test("matchConstellation matches multi-token queries across items", () => {
+  const item = { name: "Nova", spaceName: "compass", machine: "box2", status: "blocked" };
+  assert.equal(matchConstellation("box2 blocked", item), true);
+  assert.equal(matchConstellation("box1", item), false);
+  assert.equal(matchConstellation("", item), false);
+});
+
+test("focus history pushes cleanly and steps back/forward skipping dead terminals", () => {
+  let h = pushFocusHistory(null, { terminal: "t1", spaceId: "s1" });
+  h = pushFocusHistory(h, { terminal: "t2", spaceId: "s2" });
+  h = pushFocusHistory(h, { terminal: "t3", spaceId: "s3" });
+  h = pushFocusHistory(h, { terminal: "t3", spaceId: "s3" }); // dup ignored
+  assert.equal(h.entries.length, 3);
+
+  // t2 died -> Back from t3 skips t2 and lands on t1
+  const back = stepFocusHistory(h, -1, new Set(["t1", "t3"]));
+  assert.equal(back.target.terminal, "t1");
+  const fwd = stepFocusHistory(back.history, 1, new Set(["t1", "t3"]));
+  assert.equal(fwd.target.terminal, "t3");
+});
+
+test("buildVisitState borrows empty tile first and preserves single return snapshot across chained visits", () => {
+  const baseSlots = [
+    { key: "s1", spaceId: "s1", name: "ops", terminal: "t1" },
+    { key: "empty:e1", empty: true, name: "New tile" },
+  ];
+  const baseTree = {
+    kind: "run",
+    id: "r0",
+    dir: "row",
+    weight: 1000,
+    children: [
+      { kind: "leaf", id: "l0", slotKey: "s1", weight: 500 },
+      { kind: "leaf", id: "l1", slotKey: "empty:e1", weight: 500 },
+    ],
+  };
+  const saved = { slots: baseSlots, splitTree: baseTree, customTree: true };
+  const v1 = buildVisitState(saved, { key: "s9", spaceId: "s9", name: "labs", terminal: "t9" }, { focusedSlotKey: "s1", focusTerminal: "t1" });
+  assert.equal(v1.slots[1].spaceId, "s9");
+  assert.equal(v1.visitReturnTo.slots[1].empty, true);
+
+  // Chained second visit keeps original returnTo intact
+  const v2 = buildVisitState(v1, { key: "s8", spaceId: "s8", name: "radio", terminal: "t8" }, { focusedSlotKey: "s9", focusTerminal: "t9" });
+  assert.equal(v2.visitReturnTo.slots[1].empty, true);
+  assert.equal(v2.slots[1].spaceId, "s8");
+});
+
+test("buildCompareState puts two agents 50/50 side by side with restore snapshot", () => {
+  const saved = {
+    slots: [{ key: "s1", spaceId: "s1", name: "ops", terminal: "t1" }],
+    splitTree: { kind: "leaf", id: "l0", slotKey: "s1", weight: 1000 },
+    customTree: false,
+  };
+  const cmp = buildCompareState(
+    saved,
+    { key: "t:t2", spaceId: "s2", name: "Orion", terminal: "t2" },
+    { key: "t:t3", spaceId: "s2", name: "Olaf", terminal: "t3" },
+    { focusTerminal: "t1" },
+  );
+  assert.equal(cmp.slots.length, 2);
+  assert.equal(cmp.splitTree.dir, "row");
+  assert.equal(cmp.splitTree.children[0].weight, 500);
+  assert.equal(cmp.visitReturnTo.focusTerminal, "t1");
+});
+
+test("evaluateAgentTriage handles 2s done-debounce, settle auto-wake, snooze, pin and unread", () => {
+  const now = 100000;
+  // Brand-new done (500ms old) debounces to working
+  const deb = evaluateAgentTriage({ status: "done", turn: 5 }, {}, now, { doneGraceMs: 2000, doneSinceMs: now - 500 });
+  assert.equal(deb.effectiveStatus, "working");
+  assert.equal(deb.needsAttention, false);
+
+  // Settled on turn 5 stays quiet on turn 5, wakes on turn 6
+  const quiet = evaluateAgentTriage({ status: "done", turn: 5 }, { settled: true, settledTurn: 5 }, now);
+  assert.equal(quiet.settled, true);
+  assert.equal(quiet.needsAttention, false);
+  const woke = evaluateAgentTriage({ status: "done", turn: 6 }, { settled: true, settledTurn: 5 }, now);
+  assert.equal(woke.settled, false);
+  assert.equal(woke.needsAttention, true);
+
+  // Blocked breaks through snooze
+  const blk = evaluateAgentTriage({ status: "blocked", turn: 5 }, { snoozeUntil: now + 60000 }, now);
+  assert.equal(blk.snoozed, false);
+  assert.equal(blk.needsAttention, true);
+
+  // Manual unread flags idle agent
+  const unr = evaluateAgentTriage({ status: "idle", turn: 5 }, { unread: true, pinned: true }, now);
+  assert.equal(unr.needsAttention, true);
+  assert.equal(unr.pinned, true);
+});
+
+test("computeSinceYouLeft, telemetry helpers, jump hints, and Mayor command parser work cleanly", () => {
+  assert.deepEqual(
+    computeSinceYouLeft({ t1: "working", t2: "done" }, [{ address: "t1", status: "done" }, { address: "t2", status: "done" }]),
+    ["t1"],
+  );
+  const tele = {
+    local_host: "workstation",
+    terminals: { t1: { ctx_pct: 82, model: "Opus", subagents: 2 } },
+    machines: { workstation: { cpu_pct: 22, ram_pct: 48, gpu_pct: 77, temp_c: 68 } },
+  };
+  const tt = resolveTerminalTelemetry(tele, "t1");
+  assert.equal(tt.ctxPct, 82);
+  assert.equal(tt.tone, "warn");
+  assert.equal(tt.subagents, 2);
+  const mv = resolveMachineVitals(tele, "local");
+  assert.equal(mv.gpuPct, 77);
+  assert.match(mv.summary, /GPU 77% 68°C/);
+
+  const hints = assignJumpHints([{ key: "s1", spaceId: "s1", name: "ops", terminal: "t1" }], [{ id: "s1", name: "ops", machine: null }]);
+  assert.equal(hints[0].key, "A");
+
+  assert.equal(parseMayorCommand("2x2").handled, true);
+  assert.equal(parseMayorCommand("2x2").actions[0].cmd, "set:2x2:");
+  assert.equal(parseMayorCommand("compare Orion and Olaf").actions[0].kind, "compare");
+  assert.equal(parseMayorCommand("visit Nova").actions[0].target, "Nova");
+  assert.equal(parseMayorCommand("star box2 blocked").actions[0].kind, "constellation");
+  assert.equal(parseMayorCommand("how many agents are stuck on builds right now?").handled, false);
 });

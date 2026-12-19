@@ -2778,3 +2778,425 @@ export function compressPixelRuns(row, palette = {}) {
   }
   return runs;
 }
+
+// ── v1.11.0: Sticky Quick Jump, Constellations, Visit/Compare, Triage, Telemetry & Ground Control ──
+
+/**
+ * Resolve Quick Jump selection by stable `entry.key` so live urgency reorders
+ * never launch a different agent when the user presses Enter.
+ */
+export function resolveQuickJumpSelection(filtered, selectedKey = null, fallbackIdx = 0) {
+  const list = Array.isArray(filtered) ? filtered : [];
+  if (!list.length) return { index: 0, key: null, item: null, disappeared: Boolean(selectedKey) };
+  if (selectedKey) {
+    const exactIdx = list.findIndex((it) => it?.key === selectedKey);
+    if (exactIdx >= 0) {
+      return { index: exactIdx, key: selectedKey, item: list[exactIdx], disappeared: false };
+    }
+    const clamped = Math.max(0, Math.min(Number(fallbackIdx) || 0, list.length - 1));
+    return { index: clamped, key: list[clamped]?.key ?? null, item: list[clamped], disappeared: true };
+  }
+  const clamped = Math.max(0, Math.min(Number(fallbackIdx) || 0, list.length - 1));
+  return { index: clamped, key: list[clamped]?.key ?? null, item: list[clamped], disappeared: false };
+}
+
+/**
+ * Constellations: returns true if a tab/agent/space item matches a starred query.
+ */
+export function matchConstellation(query, item) {
+  const q = String(query ?? "").trim();
+  if (!q || !item) return false;
+  return filterQuickJumpItems([item], q).length > 0;
+}
+
+/**
+ * Push a visited terminal onto a bounded Back/Forward navigation ring.
+ */
+export function pushFocusHistory(history, entry, maxLen = 24) {
+  const term = entry?.terminal;
+  if (!term) return history ?? { entries: [], index: -1 };
+  const curEntries = Array.isArray(history?.entries) ? history.entries : [];
+  const curIdx = Number.isInteger(history?.index) ? history.index : curEntries.length - 1;
+  const current = curIdx >= 0 && curIdx < curEntries.length ? curEntries[curIdx] : null;
+  if (current && current.terminal === term) {
+    return { entries: curEntries, index: curIdx };
+  }
+  const trimmed = curEntries.slice(0, Math.max(0, curIdx + 1));
+  trimmed.push({ terminal: term, spaceId: entry.spaceId ?? null });
+  const capped = trimmed.slice(-Math.max(2, maxLen));
+  return { entries: capped, index: capped.length - 1 };
+}
+
+/**
+ * Step Back (-1) or Forward (+1) through focus history, skipping dead terminals.
+ */
+export function stepFocusHistory(history, delta, liveTerminals) {
+  const entries = Array.isArray(history?.entries) ? history.entries : [];
+  if (!entries.length) return { target: null, history: { entries: [], index: -1 } };
+  const liveSet = liveTerminals instanceof Set ? liveTerminals : new Set(liveTerminals ?? []);
+  const step = delta < 0 ? -1 : 1;
+  let idx = Number.isInteger(history?.index) ? history.index : entries.length - 1;
+  while (true) {
+    idx += step;
+    if (idx < 0 || idx >= entries.length) {
+      return { target: null, history };
+    }
+    const cand = entries[idx];
+    if (cand?.terminal && (!liveSet.size || liveSet.has(cand.terminal))) {
+      return { target: cand, history: { entries, index: idx } };
+    }
+  }
+}
+
+/**
+ * Build a non-destructive "Visit" layout borrowing an empty tile first,
+ * otherwise the focused tile, while preserving a single Return snapshot.
+ */
+export function buildVisitState(saved, targetSlot, { focusedSlotKey = null, focusTerminal = null, label = "" } = {}) {
+  if (!saved?.slots?.length || !targetSlot) return null;
+  const returnTo = saved.visitReturnTo ?? {
+    slots: saved.slots.map((s) => ({ ...s })),
+    splitTree: cloneSplitTree(saved.splitTree),
+    customTree: Boolean(saved.customTree),
+    maximizedKey: saved.maximizedKey ?? null,
+    focusTerminal: focusTerminal ?? null,
+    mode: saved.mode ?? "spaces",
+  };
+
+  const targetKey = slotKeyOf(targetSlot);
+  const existingIdx = saved.slots.findIndex((s) => slotKeyOf(s) === targetKey);
+  if (existingIdx >= 0) {
+    const nextSlots = saved.slots.map((s, i) => (i === existingIdx ? { ...s, terminal: targetSlot.terminal ?? s.terminal } : { ...s }));
+    return {
+      slots: nextSlots,
+      splitTree: cloneSplitTree(saved.splitTree),
+      customTree: Boolean(saved.customTree),
+      maximizedKey: null,
+      visitReturnTo: returnTo,
+      visitBanner: label || `Visiting ${targetSlot.name || "agent"}`,
+    };
+  }
+
+  let borrowIdx = saved.slots.findIndex((s) => s.empty);
+  if (borrowIdx < 0 && focusedSlotKey) {
+    borrowIdx = saved.slots.findIndex((s) => slotKeyOf(s) === focusedSlotKey);
+  }
+  if (borrowIdx < 0) borrowIdx = saved.slots.length - 1;
+
+  const borrowedKey = slotKeyOf(saved.slots[borrowIdx]);
+  const nextSlots = saved.slots.map((s, i) => (i === borrowIdx ? { ...targetSlot } : { ...s }));
+  const nextTree = saved.splitTree ? replaceLeafSlotKey(saved.splitTree, borrowedKey, targetKey) : null;
+  return {
+    slots: nextSlots,
+    splitTree: nextTree,
+    customTree: Boolean(saved.customTree),
+    maximizedKey: null,
+    visitReturnTo: returnTo,
+    visitBanner: label || `Visiting ${targetSlot.name || "agent"}`,
+  };
+}
+
+/**
+ * Build a temporary 50/50 side-by-side "Compare Two" wall for any two agents
+ * (even two tabs in the same space), with one-click Back restore.
+ */
+export function buildCompareState(saved, slotA, slotB, { focusTerminal = null, label = "" } = {}) {
+  if (!saved?.slots?.length || !slotA || !slotB) return null;
+  const returnTo = saved.visitReturnTo ?? {
+    slots: saved.slots.map((s) => ({ ...s })),
+    splitTree: cloneSplitTree(saved.splitTree),
+    customTree: Boolean(saved.customTree),
+    maximizedKey: saved.maximizedKey ?? null,
+    focusTerminal: focusTerminal ?? null,
+    mode: saved.mode ?? "spaces",
+  };
+  const keyA = slotKeyOf(slotA);
+  const keyB = slotKeyOf(slotB);
+  const safeSlotB = keyA === keyB ? { ...slotB, key: `${keyB}#compare` } : { ...slotB };
+  const splitTree = {
+    kind: "run",
+    id: "r0",
+    dir: "row",
+    weight: SPLIT_UNIT,
+    children: [
+      { kind: "leaf", id: "l0", slotKey: slotKeyOf(slotA), weight: 500 },
+      { kind: "leaf", id: "l1", slotKey: slotKeyOf(safeSlotB), weight: 500 },
+    ],
+  };
+  return {
+    slots: [{ ...slotA }, safeSlotB],
+    splitTree,
+    customTree: true,
+    maximizedKey: null,
+    visitReturnTo: returnTo,
+    visitBanner: label || `Comparing ${slotA.name || "A"} vs ${safeSlotB.name || "B"}`,
+  };
+}
+
+/**
+ * Evaluate Lounge Attention Triage (Settle, Snooze, Pin, Mark Unread) plus
+ * a ~2s `done`-debounce so brief tool-call gaps never flicker false urgency.
+ */
+export function evaluateAgentTriage(agent, triageEntry, nowMs = Date.now(), { doneGraceMs = 2000, doneSinceMs = null } = {}) {
+  const rawStatus = agent?.status || "idle";
+  const turn = Number(agent?.turn) || 0;
+  const entry = triageEntry && typeof triageEntry === "object" ? triageEntry : {};
+
+  // 2s done-debounce: treat brand-new "done" as "working" until stable
+  let effectiveStatus = rawStatus;
+  if (rawStatus === "done" && doneGraceMs > 0 && Number.isFinite(Number(doneSinceMs))) {
+    if (nowMs - Number(doneSinceMs) < doneGraceMs) {
+      effectiveStatus = "working";
+    }
+  }
+
+  // Settled auto-wakes on blocked, working, or a newer turn count
+  const settledActive =
+    Boolean(entry.settled) &&
+    effectiveStatus === "done" &&
+    turn <= (Number(entry.settledTurn) || 0);
+
+  // Snooze auto-wakes on expiry or blocked
+  const snoozedActive =
+    Number(entry.snoozeUntil) > nowMs &&
+    effectiveStatus !== "blocked";
+
+  const pinned = Boolean(entry.pinned);
+  const unread = Boolean(entry.unread) && effectiveStatus === "idle";
+
+  const needsAttention =
+    effectiveStatus === "blocked" ||
+    unread ||
+    (effectiveStatus === "done" && !settledActive && !snoozedActive);
+
+  return {
+    effectiveStatus,
+    settled: settledActive,
+    snoozed: snoozedActive,
+    pinned,
+    unread,
+    needsAttention,
+  };
+}
+
+/**
+ * Shapes-only "Since You Left" detector: returns terminal addresses whose
+ * status changed into `done` or `blocked` while the window was unseen.
+ */
+export function computeSinceYouLeft(beforeSnap, curAgents) {
+  if (!beforeSnap || typeof beforeSnap !== "object") return [];
+  const changed = [];
+  for (const a of curAgents ?? []) {
+    if (!a?.address) continue;
+    const prev = beforeSnap[a.address];
+    const cur = a.status || "idle";
+    if ((cur === "done" || cur === "blocked") && prev !== cur) {
+      changed.push(a.address);
+    }
+  }
+  return changed;
+}
+
+/**
+ * Extract per-terminal context & activity telemetry from `shared("space-wall.telemetry")`.
+ */
+export function resolveTerminalTelemetry(payload, terminalAddr) {
+  if (!payload || typeof payload !== "object" || !terminalAddr) return null;
+  const map = payload.terminals && typeof payload.terminals === "object" ? payload.terminals : null;
+  if (!map) return null;
+  const raw = map[terminalAddr] ?? map[String(terminalAddr).replace(/^local\//, "")];
+  if (!raw || typeof raw !== "object") return null;
+  const ctxPct =
+    raw.ctx_pct !== null && raw.ctx_pct !== undefined && Number.isFinite(Number(raw.ctx_pct))
+      ? Math.max(0, Math.min(100, Math.round(Number(raw.ctx_pct))))
+      : null;
+  const tone = ctxPct === null ? "ok" : ctxPct >= 90 ? "crit" : ctxPct >= 75 ? "warn" : "ok";
+  return {
+    ctxPct,
+    tone,
+    model: raw.model ? String(raw.model) : "",
+    activity: raw.activity ? String(raw.activity) : "",
+    compacted: Boolean(raw.compacted),
+    subagents: Math.max(0, Math.min(9, Number(raw.subagents) || 0)),
+  };
+}
+
+/**
+ * Extract per-machine hardware vitals from `shared("space-wall.telemetry")`.
+ */
+export function resolveMachineVitals(payload, machineName = "local") {
+  if (!payload || typeof payload !== "object") return null;
+  const map = payload.machines && typeof payload.machines === "object" ? payload.machines : null;
+  if (!map) return null;
+  const key = String(machineName || "local").toLowerCase();
+  const raw = map[key] ?? (key === "local" ? map[payload.local_host?.toLowerCase?.() ?? ""] : null);
+  if (!raw || typeof raw !== "object") return null;
+  const parts = [];
+  if (Number.isFinite(Number(raw.cpu_pct))) parts.push(`CPU ${Math.round(Number(raw.cpu_pct))}%`);
+  if (Number.isFinite(Number(raw.ram_pct))) parts.push(`RAM ${Math.round(Number(raw.ram_pct))}%`);
+  if (Number.isFinite(Number(raw.gpu_pct))) {
+    const tStr = Number.isFinite(Number(raw.temp_c)) ? ` ${Math.round(Number(raw.temp_c))}°C` : "";
+    parts.push(`GPU ${Math.round(Number(raw.gpu_pct))}%${tStr}`);
+  }
+  return {
+    cpuPct: Number.isFinite(Number(raw.cpu_pct)) ? Math.round(Number(raw.cpu_pct)) : null,
+    ramPct: Number.isFinite(Number(raw.ram_pct)) ? Math.round(Number(raw.ram_pct)) : null,
+    gpuPct: Number.isFinite(Number(raw.gpu_pct)) ? Math.round(Number(raw.gpu_pct)) : null,
+    tempC: Number.isFinite(Number(raw.temp_c)) ? Math.round(Number(raw.temp_c)) : null,
+    summary: parts.join(" · "),
+  };
+}
+
+const JUMP_KEYS = ["A", "S", "D", "F", "J", "K", "L", "G", "H", "Q", "W", "E"];
+
+/**
+ * Assign fixed home-row-first letter hints to visible tiles for 1-key Letter Jump.
+ */
+export function assignJumpHints(slots = [], allSpaces = []) {
+  const byId = new Map((allSpaces ?? []).map((s) => [s.id, s]));
+  return (slots ?? []).slice(0, JUMP_KEYS.length).map((slot, idx) => {
+    const sp = slot?.spaceId ? byId.get(slot.spaceId) : null;
+    return {
+      key: JUMP_KEYS[idx],
+      slotIdx: idx,
+      slotKey: slotKeyOf(slot),
+      name: slot?.empty ? "New tile" : (slot?.name || sp?.name || `Tile ${idx + 1}`),
+      machine: sp?.machine || null,
+      terminal: slot?.terminal || null,
+    };
+  });
+}
+
+/**
+ * Instant deterministic parser for Ground Control ("Major Tom").
+ * Executes common Space Wall actions in <5ms with 0 LLM tokens;
+ * returns `{ handled: false }` for free-form natural language so an optional
+ * fast-LLM backend (`mayor-feed`) can answer and return safe actions.
+ */
+export function parseMayorCommand(rawInput) {
+  const raw = String(rawInput ?? "").trim();
+  if (!raw) return { handled: false };
+  const low = raw.toLowerCase();
+
+  // Direct grid/layout shortcuts: 2x2, 3x2, 2x1, 1x3, 2x2|1x1, hero/3, 3cols, focus, auto
+  if (/^\d+x\d+(?:\|\d+x\d+)?$/.test(low) || low === "hero/3" || low === "3cols") {
+    return {
+      handled: true,
+      actions: [{ kind: "wallCmd", cmd: `set:${low}:` }],
+      reply: `Roger that — switching the wall to ${low}.`,
+    };
+  }
+  if (low === "focus" || low === "focus mode") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "focus" }], reply: "Focus mode engaged — hero tile front and center." };
+  }
+  if (low === "auto" || low === "auto grid") {
+    return { handled: true, actions: [{ kind: "setDensity", density: "auto" }], reply: "Back to calm Auto grid." };
+  }
+  if (low === "equalize" || low === "eq" || low === "balance") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "equalize" }], reply: "All split seams balanced evenly." };
+  }
+  if (low === "undo") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "undo" }], reply: "Rewound the last layout change." };
+  }
+  if (low === "redo") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "redo" }], reply: "Redid that layout change." };
+  }
+  if (low === "back" || low === "return") {
+    return { handled: true, actions: [{ kind: "visitBack" }], reply: "Returning you to your prior wall." };
+  }
+  if (low === "keep") {
+    return { handled: true, actions: [{ kind: "visitKeep" }], reply: "Locked this arrangement in." };
+  }
+  if (low === "jump" || low === "letters") {
+    return { handled: true, actions: [{ kind: "openJump" }], reply: "Station badges up — press any tile letter." };
+  }
+  if (low === "files" || low === "diff" || low === "changes") {
+    return { handled: true, actions: [{ kind: "toggleFiles" }], reply: "Toggled the in-wall Files & Changes drawer." };
+  }
+  if (low === "quota" || low === "usage" || low === "limits") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "quota" }], reply: "Pulling up Provider Quota & reset countdowns." };
+  }
+  if (low === "arrange" || low === "editor") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "arrange" }], reply: "Opening the visual Arrange canvas." };
+  }
+  if (low === "reset" || low === "reset wall") {
+    return { handled: true, actions: [{ kind: "resetWall" }], reply: "Wall reset to fresh auto defaults." };
+  }
+  if (low === "dark" || low === "light" || low === "toggle theme") {
+    const mode = low === "toggle theme" ? "toggle" : low;
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `theme:${mode}` }], reply: `Theme flipped (${mode}).` };
+  }
+  if (/^theme\s+(.+)$/i.test(raw)) {
+    const name = raw.replace(/^theme\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `theme:${name}` }], reply: `Switching theme to ${name}.` };
+  }
+  if (["cats", "critters", "bots", "studio", "minimal"].includes(low)) {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `pack:${low}` }], reply: `Swapped companion crew to ${low}.` };
+  }
+  if (/^pack\s+(.+)$/i.test(raw)) {
+    const name = raw.replace(/^pack\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `pack:${name}` }], reply: `Companion pack set to ${name}.` };
+  }
+  if (/^save\s+(.+)$/i.test(raw)) {
+    const name = raw.replace(/^save\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `save:${name}` }], reply: `Saved current layout preset "${name}".` };
+  }
+  if (/^preset\s+(.+)$/i.test(raw)) {
+    const name = raw.replace(/^preset\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `preset:${name}` }], reply: `Loading preset "${name}".` };
+  }
+  if (/^(?:visit|peek)\s+(.+)$/i.test(raw)) {
+    const target = raw.replace(/^(?:visit|peek)\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "visit", target }], reply: `Dropping in on ${target} — hit Back anytime to return.` };
+  }
+  if (/^(?:go|focus|find)\s+(.+)$/i.test(raw)) {
+    const target = raw.replace(/^(?:go|focus|find)\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: `focus:${target}` }], reply: `Jumping straight to ${target}.` };
+  }
+  if (/^(?:compare|vs)\s+(.+?)\s+(?:and|vs|with|&|,)\s+(.+)$/i.test(raw)) {
+    const m = raw.match(/^(?:compare|vs)\s+(.+?)\s+(?:and|vs|with|&|,)\s+(.+)$/i);
+    return {
+      handled: true,
+      actions: [{ kind: "compare", a: m[1].trim(), b: m[2].trim() }],
+      reply: `Putting ${m[1].trim()} and ${m[2].trim()} side-by-side (50/50). Hit Back to restore.`,
+    };
+  }
+  if (/^(?:compare|vs)\s+(\S+)\s+(\S+)$/i.test(raw)) {
+    const m = raw.match(/^(?:compare|vs)\s+(\S+)\s+(\S+)$/i);
+    return {
+      handled: true,
+      actions: [{ kind: "compare", a: m[1].trim(), b: m[2].trim() }],
+      reply: `Putting ${m[1].trim()} and ${m[2].trim()} side-by-side (50/50). Hit Back to restore.`,
+    };
+  }
+  if (/^stage(?:\s+(.+))?$/i.test(raw)) {
+    const arg = (raw.match(/^stage(?:\s+(.+))?$/i)?.[1] ?? "").trim().toLowerCase();
+    if (!arg) {
+      return { handled: true, actions: [{ kind: "wallCmd", cmd: "stage" }], reply: "Opening the Titlebar Cinema Stage menu." };
+    }
+    return { handled: true, actions: [{ kind: "stageSet", value: arg }], reply: `Titlebar stage → ${arg}.` };
+  }
+  if (/^star\s+(.+)$/i.test(raw)) {
+    const q = raw.replace(/^star\s+/i, "").trim();
+    return { handled: true, actions: [{ kind: "constellation", query: q }], reply: `Constellation lit for "${q}" (Esc or "clear stars" to clear).` };
+  }
+  if (low === "clear stars" || low === "unstar") {
+    return { handled: true, actions: [{ kind: "constellation", query: "" }], reply: "Cleared constellation stars." };
+  }
+  if (/^(?:settle|snooze|pin|unread)\s+(.+)$/i.test(raw)) {
+    const m = raw.match(/^(settle|snooze|pin|unread)\s+(.+)$/i);
+    return {
+      handled: true,
+      actions: [{ kind: "triage", op: m[1].toLowerCase(), target: m[2].trim() }],
+      reply: `${m[1][0].toUpperCase() + m[1].slice(1).toLowerCase()} applied to ${m[2].trim()}.`,
+    };
+  }
+  if (low === "help" || low === "?") {
+    return {
+      handled: true,
+      actions: [],
+      reply: "Try: 2x2 · 3x2 · focus · dark/light · visit <name> · compare <a> <b> · back · keep · jump · files · quota · stage <act|still|off> · star <query> · settle/snooze/pin <name> · save <preset> — or ask anything in plain English!",
+    };
+  }
+  return { handled: false };
+}

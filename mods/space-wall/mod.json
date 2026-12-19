@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -178,6 +178,48 @@
       "group": "Layout",
       "words": "stage titlebar movie flipbook animation reduced motion acts space wall",
       "about": "Choose a Space Wall titlebar stage act or switch Play / Still / Off motion mode"
+    },
+    {
+      "title": "Space Wall: Ground Control (Major Tom)",
+      "command": "space-wall.mayor",
+      "group": "Layout",
+      "words": "ground control mayor copilot chat command assistant major tom space wall",
+      "about": "Open the Ground Control mini-chat copilot to reshape the wall, visit/compare agents, or ask questions"
+    },
+    {
+      "title": "Space Wall: Letter Jump to Tile",
+      "command": "space-wall.jump",
+      "group": "Layout",
+      "words": "letter jump station hint key focus tile space wall",
+      "about": "Show fixed letter hints (A-L) for every visible tile and jump in one keystroke"
+    },
+    {
+      "title": "Space Wall: Toggle Files / Changes Drawer",
+      "command": "space-wall.files",
+      "group": "Layout",
+      "words": "files changes diff drawer sidebar panel space wall",
+      "about": "Slide Herdr's native Files or Changes drawer open beside Space Wall without exiting"
+    },
+    {
+      "title": "Space Wall: Focus Back",
+      "command": "space-wall.back",
+      "group": "Layout",
+      "words": "back previous focus history navigate space wall",
+      "about": "Jump back to the previous terminal in Space Wall's focus history"
+    },
+    {
+      "title": "Space Wall: Focus Forward",
+      "command": "space-wall.forward",
+      "group": "Layout",
+      "words": "forward next focus history navigate space wall",
+      "about": "Step forward in Space Wall's focus history"
+    },
+    {
+      "title": "Space Wall: Return from Visit / Compare",
+      "command": "space-wall.visit_back",
+      "group": "Layout",
+      "words": "return visit compare restore previous wall space wall",
+      "about": "Restore your exact previous Space Wall arrangement after a temporary Visit or Compare"
     }
   ]
 }

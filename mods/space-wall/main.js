@@ -41,15 +41,19 @@ import {
   SPLIT_UNIT,
   WALL_TEMPLATES,
   applySpaceSwap,
+  assignJumpHints,
   breedForColor,
+  buildCompareState,
   buildSpaceSlots,
   buildSplitTreeFromSlots,
   buildTemplateWall,
   buildTreeFromLayoutSpec,
+  buildVisitState,
   catStateFor,
   clampFontSize,
   cloneSplitTree,
   compressPixelRuns,
+  computeSinceYouLeft,
   computeTreeRects,
   contrastTextOn,
   createWallSnapshot,
@@ -60,6 +64,7 @@ import {
   distributeMachinePillBudgets,
   equalizeSplitTree,
   estimateTabPillWidth,
+  evaluateAgentTriage,
   extractNodeWeights,
   extractZeroPxMods,
   filterQuickJumpItems,
@@ -91,6 +96,7 @@ import {
   machineLabel,
   makeEmptySlot,
   makeSpawnedSpaceSlot,
+  matchConstellation,
   mergeSeamBranch,
   moveLeafInTree,
   moveSlot,
@@ -98,11 +104,13 @@ import {
   normalizeDensity,
   normalizePack,
   packMeta,
+  parseMayorCommand,
   parseWallCommand,
   pickOuterPlusHostSeams,
   pickThemeName,
   pillBudgetForWidth,
   promoteToHero,
+  pushFocusHistory,
   reconcileSlots,
   reconcileSplitTree,
   removeLeafInTree,
@@ -110,11 +118,15 @@ import {
   replaceLeafSlotKey,
   resizeTreePair,
   resolveCompanionAvatar,
+  resolveMachineVitals,
+  resolveQuickJumpSelection,
   resolveSnapshotToLive,
   resolveSpaceSpecList,
+  resolveTerminalTelemetry,
   selectStageFrame,
   slotKeyOf,
   slotOwnsSpace,
+  stepFocusHistory,
   suggestUniqueSpaceName,
   summarizeQuotaBadges,
   swapRunSiblings,
@@ -148,6 +160,17 @@ const QUOTA_REFRESH_KEY = "space-wall.quota.refresh";
 const QUOTA_BUSY_KEY = "space-wall.quota.busy";
 const STAGE_KEY = "space-wall.stage";
 const STAGE_SELECT_KEY = "space-wall.stage.select";
+const TELEMETRY_KEY = "space-wall.telemetry";
+const TRIAGE_KEY = "space-wall.triage";
+const DONE_SINCE_KEY = "space-wall.done-since";
+const SINCE_LEFT_KEY = "space-wall.since-left";
+const CONSTELLATION_KEY = "space-wall.constellation";
+const FOCUS_HIST_KEY = "space-wall.focus-history";
+const MAYOR_PROFILE_KEY = "space-wall.mayor.profile";
+const MAYOR_CHAT_KEY = "space-wall.mayor.chat";
+const MAYOR_REQ_KEY = "space-wall.mayor.req";
+const MAYOR_RES_KEY = "space-wall.mayor.res";
+const MAYOR_BUSY_KEY = "space-wall.mayor.busy";
 const KNOWN_AGENTS_KEY = "new-menu.agents";
 const MAX_HISTORY = 30;
 const MAX_SNAPSHOTS = 12;
@@ -437,6 +460,7 @@ function getPrefs() {
   const lastPack = normalizePack(raw.lastPack, true);
   const quotaDisplay = raw.quotaDisplay === "used" ? "used" : "remaining";
   const stageMotion = raw.stageMotion === "still" || raw.stageMotion === "off" ? raw.stageMotion : "auto";
+  const filesDrawer = raw.filesDrawer === "files" || raw.filesDrawer === "changes" ? raw.filesDrawer : "off";
   return {
     fontSize: clampFontSize(raw.fontSize ?? DEFAULT_FONT_SIZE),
     filter: raw.filter === "all" ? "all" : "agents",
@@ -448,6 +472,7 @@ function getPrefs() {
     merge: raw.merge !== false,
     quotaDisplay,
     stageMotion,
+    filesDrawer,
   };
 }
 
@@ -473,6 +498,7 @@ function setPrefs(patch) {
   next.merge = next.merge !== false;
   next.quotaDisplay = next.quotaDisplay === "used" ? "used" : "remaining";
   next.stageMotion = next.stageMotion === "still" || next.stageMotion === "off" ? next.stageMotion : "auto";
+  next.filesDrawer = next.filesDrawer === "files" || next.filesDrawer === "changes" ? next.filesDrawer : "off";
   setShared(PREFS_KEY, next);
   return next;
 }
@@ -699,6 +725,25 @@ function buildWallTree(baseRoot, slots, prefs, size, { splitTree = null, customT
       type: "block",
       size: { px: OUTER_RAIL_PX },
       content: { mod: WALL_ID, props: { outerEdge: "right" } },
+    });
+  }
+  if (prefs.filesDrawer === "files" || prefs.filesDrawer === "changes") {
+    wallRowChildren.push({
+      id: `${WALL_ID}-drawer`,
+      type: "column",
+      size: { px: 340 },
+      min: 240,
+      max: 680,
+      background: "background",
+      radius: 10,
+      border: { width: 1, color: "border" },
+      children: [
+        {
+          id: `${WALL_ID}-drawer-body`,
+          type: "block",
+          content: { mod: prefs.filesDrawer, props: { bare: true } },
+        },
+      ],
     });
   }
 
@@ -2105,6 +2150,12 @@ const COMMANDS = {
   quick_jump: () => openQuickJumpPopup(),
   quota: () => openQuotaPopup(),
   stage: () => openStagePopup(),
+  mayor: () => openMayorPopup(),
+  jump: () => openJumpPopup(),
+  files: () => cycleFilesDrawer(),
+  back: () => stepWallFocusHistory(-1),
+  forward: () => stepWallFocusHistory(1),
+  visit_back: () => returnFromVisit(),
   next_tab: () => cycleFocusedTileTab(1),
   prev_tab: () => cycleFocusedTileTab(-1),
   equalize: () => equalizeWall(),
@@ -2182,6 +2233,10 @@ function renderTopBar(view = null) {
   const windows = w?.platform === "windows";
   const prefs = getPrefs();
   const saved = shared(STATE_KEY);
+  const visitBanner = saved?.visitReturnTo ? (saved.visitBanner || "Visiting") : "";
+  const constellation = String(shared(CONSTELLATION_KEY) ?? "").trim();
+  const mayorProf = getMayorProfile();
+  const mayorAvatarEl = renderMayorAvatar(mayorProf, 16);
   const sp = spaces();
   const ps = panes();
   const ag = agents();
@@ -2338,6 +2393,78 @@ function renderTopBar(view = null) {
               .child(div().text_size(11).font_semibold().text_color(t.accent).child("Restore grid")),
           ),
         )
+        // Visit / Compare return banner (one-click Back + Keep)
+        .when(Boolean(visitBanner), (el) =>
+          el.child(
+            h_flex()
+              .h(22)
+              .px(6)
+              .gap(5)
+              .rounded(6)
+              .bg(withAlpha(t.accent, "20"))
+              .border(1)
+              .border_color(withAlpha(t.accent, "55"))
+              .items_center()
+              .flex_none()
+              .child(
+                h_flex()
+                  .id("wall-visit-back")
+                  .px(4)
+                  .h(18)
+                  .rounded(4)
+                  .items_center()
+                  .cursor_pointer()
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(t.accent)
+                  .hover((s) => s.bg(withAlpha(t.accent, "30")))
+                  .tooltip(`${visitBanner} — restore your exact previous wall`)
+                  .on_mouse_down("left", stop)
+                  .on_click(() => attempt(() => returnFromVisit()))
+                  .child("← Back"),
+              )
+              .child(div().text_size(10.5).text_color(t.muted).child(visitBanner.length > 26 ? `${visitBanner.slice(0, 25)}…` : visitBanner))
+              .child(
+                h_flex()
+                  .id("wall-visit-keep")
+                  .px(4)
+                  .h(18)
+                  .rounded(4)
+                  .items_center()
+                  .cursor_pointer()
+                  .text_size(10.5)
+                  .text_color(t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip("Keep this layout and clear the Back snapshot")
+                  .on_mouse_down("left", stop)
+                  .on_click(() => attempt(() => keepVisitedWall()))
+                  .child("Keep"),
+              ),
+          ),
+        )
+        // Constellation active star pill
+        .when(Boolean(constellation), (el) =>
+          el.child(
+            h_flex()
+              .id("wall-constellation-pill")
+              .h(22)
+              .px(7)
+              .gap(4)
+              .rounded(6)
+              .bg(withAlpha(t.working, "22"))
+              .border(1)
+              .border_color(withAlpha(t.working, "55"))
+              .items_center()
+              .flex_none()
+              .cursor_pointer()
+              .hover((s) => s.bg(withAlpha(t.working, "34")))
+              .tooltip(`Constellation filter "${constellation}" — click to clear stars`)
+              .on_mouse_down("left", stop)
+              .on_click(() => setShared(CONSTELLATION_KEY, ""))
+              .child(div().text_size(11).font_semibold().text_color(t.working).child(`★ ${constellation.length > 16 ? `${constellation.slice(0, 15)}…` : constellation}`))
+              .child(div().text_size(10).text_color(t.muted).child("×")),
+          ),
+        )
         // Cycling attention chips (blocked gets sole urgent color; done stays calm)
         .when(blocked.length > 0, (el) =>
           el.child(
@@ -2437,6 +2564,37 @@ function renderTopBar(view = null) {
             (e) => openViewPopup(e?.position ?? null),
             { tip: "Font size, cross-machine Merge, Companion art packs, Lounge, and Theme" },
           ),
+        )
+        .child(
+          ghostBtn(
+            "wall-files-toggle",
+            prefs.filesDrawer === "changes" ? "Changes" : "Files",
+            () => cycleFilesDrawer(),
+            {
+              tip: "Toggle in-wall Files / Changes drawer (off → Files → Changes → off)",
+              active: prefs.filesDrawer !== "off",
+            },
+          ),
+        )
+        .child(
+          h_flex()
+            .id("wall-mayor-btn")
+            .h(24)
+            .px(7)
+            .gap(5)
+            .rounded(6)
+            .bg(withAlpha(t.raised, "cc"))
+            .border(1)
+            .border_color(t.border)
+            .items_center()
+            .flex_none()
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).border_color(t.accent))
+            .tooltip(`Ground Control (${mayorProf.name}) — Ctrl+Shift+G or type commands like "2x2", "compare A B", "visit X"`)
+            .on_mouse_down("left", stop)
+            .on_click((e) => attempt(() => openMayorPopup(e?.position ?? null)))
+            .child(mayorAvatarEl)
+            .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(mayorProf.shortName)),
         )
         .when(canUndo, (el) =>
           el.child(ghostBtn("wall-undo", "↩", () => undoWall(), { tip: `Undo ${lastUndo}`, px: 6 })),
@@ -2589,26 +2747,39 @@ function renderCardHeader(view, p) {
     const fullElapsed = item.isAgent ? formatElapsed(item.since, now) : "";
     const elapsed = selected && showElapsed ? fullElapsed : "";
     const statusText = item.status === "blocked" ? "needs you" : item.status || "";
-    const tipMeta = [statusText, fullElapsed].filter(Boolean).join(" · ");
+    const tele = resolveTerminalTelemetry(shared(TELEMETRY_KEY), item.terminal);
+    const constellationQ = String(shared(CONSTELLATION_KEY) ?? "").trim();
+    const isStarred = constellationQ
+      ? matchConstellation(constellationQ, {
+          name: item.tabName,
+          spaceName: displayName,
+          machine: machineLabel(item.machine),
+          status: item.status,
+          program: item.program?.name || "",
+          title: item.title || "",
+        })
+      : false;
+    const unseenList = Array.isArray(shared(SINCE_LEFT_KEY)) ? shared(SINCE_LEFT_KEY) : [];
+    const changedAway = unseenList.includes(item.terminal);
+    const ctxNote = tele?.ctxPct !== null && tele?.ctxPct !== undefined ? `ctx ${tele.ctxPct}%${tele.compacted ? " compacted" : ""}` : "";
+    const tipMeta = [statusText, fullElapsed, ctxNote, tele?.subagents ? `+${tele.subagents} sub` : "", changedAway ? "changed while away" : ""].filter(Boolean).join(" · ");
     const tipBase = `${machineLabel(item.machine)} · ${item.title ? `${item.tabName} — ${item.title}` : item.tabName}${tipMeta ? ` (${tipMeta})` : ""}`;
     const tipHint = item.tabId
       ? item.isAgent
         ? "double-click rename · right-click menu to close"
         : "double-click rename · right-click menu"
       : "";
-    return h_flex()
+    const ctxColor = tele?.tone === "crit" ? t.blocked : tele?.tone === "warn" ? t.working : t.accent;
+    return v_flex()
       .id(pillKey)
       .h(22)
-      .px(6)
-      .gap(4)
       .rounded(6)
-      .items_center()
+      .overflow_hidden()
       .when(selected, (el) => el.min_w(0))
       .when(!selected, (el) => el.flex_none())
       .cursor_pointer()
-      .text_size(12)
-      .when(selected, (el) => el.bg(t.selected).text_color(t.foreground).font_medium().border(1).border_color(t.border))
-      .when(!selected, (el) => el.bg("#00000000").text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .when(selected, (el) => el.bg(t.selected).border(1).border_color(isStarred ? t.working : t.border))
+      .when(!selected, (el) => el.bg(isStarred ? withAlpha(t.working, "1a") : "#00000000").hover((s) => s.bg(t.hover)))
       .tooltip(tipHint ? `${tipBase} (${tipHint})` : tipBase)
       .on_mouse_down("left", (e, downCx) => {
         downCx.stop_propagation();
@@ -2628,32 +2799,58 @@ function renderCardHeader(view, p) {
       .on_click(() => attempt(() => pickTab(item.terminal)))
       .child(
         h_flex()
-          .gap(3)
+          .flex_1()
+          .px(6)
+          .gap(4)
           .items_center()
-          .flex_none()
-          .child(statusBadge(t, item.status, true))
-          .when(Boolean(iconEl), (el) => el.child(iconEl)),
+          .text_size(12)
+          .when(selected, (el) => el.text_color(t.foreground).font_medium())
+          .when(!selected, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+          .when(isStarred, (el) => el.child(div().text_size(10).text_color(t.working).flex_none().child("★")))
+          .when(changedAway && !isStarred, (el) => el.child(div().size(5).rounded(3).bg(t.accent).flex_none()))
+          .child(
+            h_flex()
+              .gap(3)
+              .items_center()
+              .flex_none()
+              .child(statusBadge(t, item.status, true))
+              .when(Boolean(iconEl), (el) => el.child(iconEl)),
+          )
+          .child(div().min_w(0).truncate().child(label))
+          .when(Boolean(tele?.subagents > 0), (el) =>
+            el.child(div().text_size(9.5).text_color(t.accent).flex_none().child(`+${tele.subagents}`)),
+          )
+          .when(Boolean(elapsed), (el) => el.child(div().text_size(11).text_color(t.dim).child(elapsed)))
+          .when(Boolean(selected && item.tabId && !item.isAgent), (el) =>
+            el.child(
+              h_flex()
+                .id(`${pillKey}-close`)
+                .size(16)
+                .rounded(4)
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .text_color(t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Close shell tab")
+                .on_mouse_down("left", stop)
+                .on_click((_e, clickCx) => {
+                  clickCx.stop_propagation();
+                  attempt(() => run("tab.close", { id: item.tabId }));
+                })
+                .child(wallIcon("close", 10)),
+            ),
+          ),
       )
-      .child(div().min_w(0).truncate().child(label))
-      .when(Boolean(elapsed), (el) => el.child(div().text_size(11).text_color(t.dim).child(elapsed)))
-      .when(Boolean(selected && item.tabId && !item.isAgent), (el) =>
+      .when(Boolean(tele && tele.ctxPct !== null && tele.ctxPct > 0), (el) =>
         el.child(
           h_flex()
-            .id(`${pillKey}-close`)
-            .size(16)
-            .rounded(4)
-            .items_center()
-            .justify_center()
+            .w_full()
+            .h(2)
             .flex_none()
-            .text_color(t.dim)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Close shell tab")
-            .on_mouse_down("left", stop)
-            .on_click((_e, clickCx) => {
-              clickCx.stop_propagation();
-              attempt(() => run("tab.close", { id: item.tabId }));
-            })
-            .child(wallIcon("close", 10)),
+            .bg(withAlpha(t.border, "66"))
+            .child(div().h_full().flex_grow(Math.max(1, tele.ctxPct)).flex_basis(0).bg(ctxColor))
+            .when(tele.ctxPct < 100, (bar) => bar.child(div().h_full().flex_grow(100 - tele.ctxPct).flex_basis(0))),
         ),
       );
   };
@@ -2787,13 +2984,14 @@ function renderCardHeader(view, p) {
       if (gIdx > 0) tabAreaChildren.push(div().w(1).h(12).flex_none().bg(t.border));
       const { counts } = groupMeta[gIdx];
       const { shown, extra } = pickVisibleItems(mg.items, caps[gIdx] ?? 1);
+      const mv = resolveMachineVitals(shared(TELEMETRY_KEY), mg.machine || "local");
       tabAreaChildren.push(
         h_flex()
           .id(`wall-mdot-${slotIdx}-${gIdx}`)
           .gap(4)
           .items_center()
           .flex_none()
-          .tooltip(`Machine: ${mg.label}`)
+          .tooltip(`Machine: ${mg.label}${mv?.summary ? ` · ${mv.summary}` : ""}`)
           .child(div().size(6).rounded(3).bg(mg.color))
           .child(div().text_size(11).font_medium().text_color(mg.color).child(mg.label)),
       );
@@ -3198,13 +3396,36 @@ function renderCatLounge() {
   const onWallTerms = new Set((saved?.slots ?? []).map((s) => s.terminal));
 
   const attentionOnly = prefs.loungeMode === "attention";
-  const rank = (st) => (st === "blocked" ? 0 : st === "done" ? 1 : st === "working" ? 2 : 3);
+  const triageMap = shared(TRIAGE_KEY) ?? {};
+  const doneSinceMap = shared(DONE_SINCE_KEY) ?? {};
+  const telePayload = shared(TELEMETRY_KEY);
+  const constellationQ = String(shared(CONSTELLATION_KEY) ?? "").trim();
+  const triagedByAddr = new Map();
+  for (const a of ag) {
+    triagedByAddr.set(
+      a.address,
+      evaluateAgentTriage(a, triageMap[a.address], now, { doneGraceMs: 2000, doneSinceMs: doneSinceMap[a.address] }),
+    );
+  }
+  const rank = (a) => {
+    const tr = triagedByAddr.get(a.address);
+    if (tr?.effectiveStatus === "blocked") return 0;
+    if (tr?.pinned) return 1;
+    if (tr?.needsAttention) return 2;
+    if (tr?.effectiveStatus === "working") return 3;
+    return 4;
+  };
   const baseSorted = [...ag].sort((a, b) => {
-    const rd = rank(a.status) - rank(b.status);
+    const rd = rank(a) - rank(b);
     if (rd !== 0) return rd;
     return (spaceOrder.get(a.space) ?? 999) - (spaceOrder.get(b.space) ?? 999);
   });
-  const visible = attentionOnly ? baseSorted.filter((a) => a.status === "blocked" || a.status === "done") : baseSorted;
+  const visible = attentionOnly
+    ? baseSorted.filter((a) => {
+        const tr = triagedByAddr.get(a.address);
+        return Boolean(tr?.needsAttention || tr?.pinned);
+      })
+    : baseSorted;
 
   // Disambiguate repeated fallback names (e.g. multiple unnamed agents in the same space)
   const rawNames = visible.map((a) => labels.get(a.address)?.name || spaceById.get(a.space)?.name || a.space_name || "space");
@@ -3216,8 +3437,9 @@ function renderCatLounge() {
     const space = spaceById.get(agent.space);
     const { hex: accent, breed } = spaceColorInfo(space ?? { id: agent.space, name: agent.space_name });
     const mColor = machineColorHex(space?.machine, dark);
+    const tr = triagedByAddr.get(agent.address) ?? { effectiveStatus: agent.status };
     const isFocused = f?.terminal === agent.address;
-    const isBlocked = agent.status === "blocked";
+    const isBlocked = tr.effectiveStatus === "blocked";
     const onWall = onWallTerms.has(agent.address);
     const elapsed = formatElapsed(agent.since, now);
     const tag = labels.get(agent.address);
@@ -3228,42 +3450,92 @@ function renderCatLounge() {
     const displayLabel = (nameTotals.get(baseName) ?? 0) > 1 ? `${baseName} #${seq}` : baseName;
     const label = [...displayLabel].length > 14 ? `${[...displayLabel].slice(0, 13).join("")}…` : displayLabel;
     const description = [tag?.name, spaceName, tag?.info].filter(Boolean).join(" · ");
+    const tele = resolveTerminalTelemetry(telePayload, agent.address);
+    const isStarred = constellationQ
+      ? matchConstellation(constellationQ, {
+          name: displayLabel,
+          spaceName,
+          machine: machineLabel(space?.machine),
+          status: tr.effectiveStatus,
+          info: tag?.info || "",
+          program: agent.program?.name || agent.app || "",
+        })
+      : false;
     const stateText =
-      agent.status === "blocked" ? "needs you!" : agent.status === "working" ? "coding" : agent.status === "done" ? "done" : "napping";
+      tr.effectiveStatus === "blocked"
+        ? "needs you!"
+        : tr.settled
+          ? "settled"
+          : tr.snoozed
+            ? "snoozed"
+            : tr.unread
+              ? "marked unread"
+              : tr.effectiveStatus === "working"
+                ? "coding"
+                : tr.effectiveStatus === "done"
+                  ? "done"
+                  : "napping";
+    const ctxTip = tele?.ctxPct !== null && tele?.ctxPct !== undefined ? ` · ctx ${tele.ctxPct}%` : "";
+    const ctxColor = tele?.tone === "crit" ? t.blocked : tele?.tone === "warn" ? t.working : t.accent;
 
-    return h_flex()
+    return v_flex()
       .id(`wall-cat-${idx}`)
       .h(24)
-      .px(6)
-      .gap(4)
       .rounded(6)
-      .items_center()
+      .overflow_hidden()
       .flex_none()
       .cursor_pointer()
       .when(isBlocked, (el) => el.bg(withAlpha(t.blocked, "1c")))
-      .when(!isBlocked && isFocused, (el) => el.bg(withAlpha(accent, "20")))
-      .when(!isBlocked && !isFocused, (el) => el.bg("#00000000").opacity(onWall ? 1 : 0.78))
+      .when(!isBlocked && isStarred, (el) => el.bg(withAlpha(t.working, "22")))
+      .when(!isBlocked && !isStarred && isFocused, (el) => el.bg(withAlpha(accent, "20")))
+      .when(!isBlocked && !isStarred && !isFocused, (el) => el.bg("#00000000").opacity(tr.settled || tr.snoozed ? 0.55 : onWall ? 1 : 0.78))
       .hover((s) => s.bg(t.hover).opacity(1))
-      .tooltip(`${description} (${machineLabel(space?.machine)}) · ${agent.program?.name ?? agent.app ?? "agent"} · ${stateText}${elapsed ? ` (${elapsed})` : ""}`)
+      .tooltip(`${description} (${machineLabel(space?.machine)}) · ${agent.program?.name ?? agent.app ?? "agent"} · ${stateText}${elapsed ? ` (${elapsed})` : ""}${ctxTip}\nRight-click: Visit · Compare · Settle · Snooze · Pin`)
       .on_mouse_down("left", stop)
+      .on_mouse_down("right", (e, rightCx) => {
+        rightCx.stop_propagation();
+        attempt(() => openTriageMenu(agent, displayLabel, e?.position ?? null));
+      })
       .on_click(() => attempt(() => jumpToAgent(agent)))
       .child(
-        companionAvatarEl(breed, agent.status, 20, {
-          pack: prefs.pack,
-          avatarLabel: tag?.avatar || "",
-          isRemote: Boolean(space?.machine || String(agent.address || "").includes("/")),
-        }),
+        h_flex()
+          .flex_1()
+          .px(6)
+          .gap(4)
+          .items_center()
+          .when(isStarred || tr.pinned, (el) =>
+            el.child(div().text_size(9.5).text_color(isStarred ? t.working : t.accent).flex_none().child("★")),
+          )
+          .child(
+            companionAvatarEl(breed, tr.effectiveStatus, 20, {
+              pack: prefs.pack,
+              avatarLabel: tag?.avatar || "",
+              isRemote: Boolean(space?.machine || String(agent.address || "").includes("/")),
+            }),
+          )
+          .child(
+            div()
+              .text_size(12)
+              .when(isBlocked, (el) => el.font_semibold().text_color(t.blocked))
+              .when(!isBlocked && isFocused, (el) => el.font_semibold().text_color(t.foreground))
+              .when(!isBlocked && !isFocused, (el) => el.text_color(t.foreground))
+              .child(label),
+          )
+          .when(Boolean(tele?.subagents > 0), (el) =>
+            el.child(div().text_size(9.5).text_color(t.accent).flex_none().child(`+${tele.subagents}`)),
+          )
+          .when(Boolean(space?.machine), (el) => el.child(div().size(5).rounded(3).flex_none().bg(mColor))),
       )
-      .child(
-        div()
-          .text_size(12)
-          .when(isBlocked, (el) => el.font_semibold().text_color(t.blocked))
-          .when(!isBlocked && isFocused, (el) => el.font_semibold().text_color(t.foreground))
-          .when(!isBlocked && !isFocused, (el) => el.text_color(t.foreground))
-          .child(label),
-      )
-      .when(Boolean(space?.machine), (el) =>
-        el.child(div().size(5).rounded(3).flex_none().bg(mColor)),
+      .when(Boolean(tele && tele.ctxPct !== null && tele.ctxPct > 0), (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .h(2)
+            .flex_none()
+            .bg(withAlpha(t.border, "66"))
+            .child(div().h_full().flex_grow(Math.max(1, tele.ctxPct)).flex_basis(0).bg(ctxColor))
+            .when(tele.ctxPct < 100, (bar) => bar.child(div().h_full().flex_grow(100 - tele.ctxPct).flex_basis(0))),
+        ),
       );
   });
 
@@ -6578,7 +6850,12 @@ function renderLoungeListPopup(view, p) {
   const labels = wallLabels(shared("names.hidden") ? [] : terminals());
   const query = readInputDraft(view?.quickJumpInput).trim();
   const filtered = computeQuickJumpMatches(query, { sp, ps, ag, labels });
-  const clampedIdx = filtered.length ? Math.max(0, Math.min(view?.quickJumpIdx ?? 0, filtered.length - 1)) : 0;
+  const sel = resolveQuickJumpSelection(filtered, view?.quickJumpKey ?? null, view?.quickJumpIdx ?? 0);
+  const clampedIdx = sel.index;
+  if (view && !sel.disappeared) {
+    view.quickJumpIdx = clampedIdx;
+    if (sel.key) view.quickJumpKey = sel.key;
+  }
 
   const activateEntry = (entry) => {
     if (!entry) return;
@@ -6593,8 +6870,9 @@ function renderLoungeListPopup(view, p) {
   };
 
   if (view) {
+    view._quickJumpItems = filtered;
     view._quickJumpCount = filtered.length;
-    // Resolve live query & index on submit so rapid type+Enter before redraw never jumps to a stale row
+    // Resolve live query & sticky key on submit so live urgency reorders never jump to the wrong agent
     view._commitQuickJump = () => {
       const liveQuery = readInputDraft(view.quickJumpInput).trim();
       const liveLabels = wallLabels(shared("names.hidden") ? [] : terminals());
@@ -6605,8 +6883,13 @@ function renderLoungeListPopup(view, p) {
         labels: liveLabels,
       });
       if (!liveMatches.length) return;
-      const liveIdx = Math.max(0, Math.min(view.quickJumpIdx ?? 0, liveMatches.length - 1));
-      activateEntry(liveMatches[liveIdx]);
+      const liveSel = resolveQuickJumpSelection(liveMatches, view.quickJumpKey ?? null, view.quickJumpIdx ?? 0);
+      if (liveSel.disappeared) {
+        view.quickJumpKey = liveSel.key;
+        view.quickJumpIdx = liveSel.index;
+        return; // Stay open cleanly if the chosen entry vanished mid-keystroke
+      }
+      activateEntry(liveSel.item);
     };
   }
 
@@ -6686,15 +6969,19 @@ function renderLoungeListPopup(view, p) {
         }
         if (e.key === "down" || e.key === "arrowdown") {
           keyCx.stop_propagation();
-          const n = Math.max(1, view._quickJumpCount || 1);
+          const list = view._quickJumpItems ?? [];
+          const n = Math.max(1, list.length || view._quickJumpCount || 1);
           view.quickJumpIdx = ((view.quickJumpIdx ?? 0) + 1) % n;
+          view.quickJumpKey = list[view.quickJumpIdx]?.key ?? null;
           keyCx.notify();
           return;
         }
         if (e.key === "up" || e.key === "arrowup") {
           keyCx.stop_propagation();
-          const n = Math.max(1, view._quickJumpCount || 1);
+          const list = view._quickJumpItems ?? [];
+          const n = Math.max(1, list.length || view._quickJumpCount || 1);
           view.quickJumpIdx = (((view.quickJumpIdx ?? 0) - 1) % n + n) % n;
+          view.quickJumpKey = list[view.quickJumpIdx]?.key ?? null;
           keyCx.notify();
         }
       }),
@@ -6731,13 +7018,48 @@ function renderLoungeListPopup(view, p) {
         h_flex()
           .w_full()
           .h(28)
-          .px(6)
-          .rounded(6)
-          .bg(t.raised)
-          .border(1)
-          .border_color(t.border)
+          .gap(5)
           .items_center()
-          .child(Input.new(view.quickJumpInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground)),
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .h_full()
+              .px(6)
+              .rounded(6)
+              .bg(t.raised)
+              .border(1)
+              .border_color(t.border)
+              .items_center()
+              .child(Input.new(view.quickJumpInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground)),
+          )
+          .when(Boolean(query), (row) => {
+            const isStarred = String(shared(CONSTELLATION_KEY) ?? "").trim().toLowerCase() === query.toLowerCase();
+            return row.child(
+              h_flex()
+                .id("wall-ll-star")
+                .h(28)
+                .px(8)
+                .rounded(6)
+                .items_center()
+                .flex_none()
+                .cursor_pointer()
+                .bg(isStarred ? withAlpha(t.working, "28") : t.raised)
+                .border(1)
+                .border_color(isStarred ? t.working : t.border)
+                .text_size(11)
+                .font_semibold()
+                .text_color(isStarred ? t.working : t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip(isStarred ? "Clear Constellation stars" : `Constellation: star every match for "${query}" across the wall`)
+                .on_mouse_down("left", stop)
+                .on_click(() => {
+                  setShared(CONSTELLATION_KEY, isStarred ? "" : query);
+                  closeOverlay(p.overlay);
+                })
+                .child(isStarred ? "★ Clear" : "★ Star"),
+            );
+          }),
       ),
     )
     .child(
@@ -6768,6 +7090,723 @@ function renderLoungeListPopup(view, p) {
         .when(query.length > 0, (el) =>
           el.child(div().text_size(10).text_color(t.dim).child(`${filtered.length} ${filtered.length === 1 ? "match" : "matches"}`)),
         ),
+    );
+}
+
+// ── Ground Control ("Major Tom"), Visit/Compare, Letter Jump & Triage ───────
+
+function getMayorProfile() {
+  const custom = shared(MAYOR_PROFILE_KEY);
+  const name = typeof custom?.name === "string" && custom.name.trim() ? custom.name.trim().slice(0, 28) : "Major Tom";
+  const shortName = typeof custom?.shortName === "string" && custom.shortName.trim() ? custom.shortName.trim().slice(0, 14) : "Ground Ctrl";
+  const role = typeof custom?.role === "string" && custom.role.trim() ? custom.role.trim().slice(0, 48) : "Mission Control Mayor";
+  const rawAvatar = typeof custom?.avatar === "string" ? custom.avatar.trim() : "";
+  const safeAvatar = rawAvatar && /^avatars\/[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp|svg)$/i.test(rawAvatar) ? rawAvatar : "";
+  return { name, shortName, role, avatar: safeAvatar, hasBackend: Boolean(custom?.backendReady) };
+}
+
+function renderMayorAvatar(prof, size = 24) {
+  const src = prof?.avatar || `mods/${WALL_ID}/cats/marmalade-idle.svg`;
+  return image(src).w(size).h(size).rounded(Math.max(4, Math.round(size / 4))).flex_none();
+}
+
+function cycleFilesDrawer() {
+  const cur = getPrefs().filesDrawer;
+  const next = cur === "off" ? "files" : cur === "files" ? "changes" : "off";
+  if (!findNode(layout(), WALL_ID)) {
+    setPrefs({ filesDrawer: next });
+    return;
+  }
+  refreshWallFromPrefs({ filesDrawer: next });
+}
+
+function resolveAgentOrSpaceTarget(query) {
+  const q = String(query ?? "").trim();
+  if (!q) return null;
+  const sp = spaces();
+  const ps = panes();
+  const ag = agents();
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+  const matches = computeQuickJumpMatches(q, { sp, ps, ag, labels });
+  return matches[0] ?? null;
+}
+
+function makeSlotFromEntry(entry) {
+  if (!entry || !entry.terminal || !entry.spaceId) return null;
+  return {
+    key: `t:${entry.terminal}`,
+    spaceId: entry.spaceId,
+    spaceIds: [entry.spaceId],
+    name: entry.name || entry.spaceName || "agent",
+    terminal: entry.terminal,
+    perTerminal: true,
+  };
+}
+
+function visitAgentOnWall(targetOrEntry) {
+  const saved = shared(STATE_KEY);
+  if (!saved?.slots?.length || !findNode(layout(), WALL_ID)) {
+    if (targetOrEntry?.agent) jumpToAgent(targetOrEntry.agent);
+    return;
+  }
+  const entry = typeof targetOrEntry === "string" ? resolveAgentOrSpaceTarget(targetOrEntry) : targetOrEntry;
+  const targetSlot = makeSlotFromEntry(entry);
+  if (!targetSlot) {
+    notify({ title: "Space Wall", body: `Could not find "${typeof targetOrEntry === "string" ? targetOrEntry : "agent"}" to visit.`, level: "warning" });
+    return;
+  }
+  const f = focused();
+  const focusedSlot = saved.slots.find((s) => s.terminal === f?.terminal);
+  const visit = buildVisitState(
+    { ...saved, splitTree: currentSyncedTree(saved, layout()) },
+    targetSlot,
+    {
+      focusedSlotKey: focusedSlot ? slotKeyOf(focusedSlot) : null,
+      focusTerminal: f?.terminal ?? null,
+      label: `Visiting ${targetSlot.name}`,
+    },
+  );
+  if (!visit) return;
+  const nextSaved = { ...saved, ...visit };
+  setShared(STATE_KEY, nextSaved);
+  const nextTree = buildWallTree(layout(), visit.slots, getPrefs(), shared(SIZE_KEY), {
+    splitTree: visit.splitTree,
+    customTree: visit.customTree,
+    maximizedKey: null,
+  });
+  run("layout.set", { layout: nextTree });
+  if (targetSlot.terminal) run("pane.focus", { terminal: targetSlot.terminal });
+}
+
+function compareAgentsOnWall(targetA, targetB) {
+  const saved = shared(STATE_KEY);
+  if (!saved?.slots?.length || !findNode(layout(), WALL_ID)) return;
+  const entryA = typeof targetA === "string" ? resolveAgentOrSpaceTarget(targetA) : targetA;
+  const entryB = typeof targetB === "string" ? resolveAgentOrSpaceTarget(targetB) : targetB;
+  const slotA = makeSlotFromEntry(entryA);
+  const slotB = makeSlotFromEntry(entryB);
+  if (!slotA || !slotB) {
+    notify({ title: "Space Wall", body: "Need two live agents or tabs to compare side-by-side.", level: "warning" });
+    return;
+  }
+  const f = focused();
+  const cmp = buildCompareState(
+    { ...saved, splitTree: currentSyncedTree(saved, layout()) },
+    slotA,
+    slotB,
+    { focusTerminal: f?.terminal ?? null, label: `${slotA.name} vs ${slotB.name}` },
+  );
+  if (!cmp) return;
+  const nextSaved = { ...saved, ...cmp };
+  setShared(STATE_KEY, nextSaved);
+  const nextTree = buildWallTree(layout(), cmp.slots, getPrefs(), shared(SIZE_KEY), {
+    splitTree: cmp.splitTree,
+    customTree: true,
+    maximizedKey: null,
+  });
+  run("layout.set", { layout: nextTree });
+  if (slotA.terminal) run("pane.focus", { terminal: slotA.terminal });
+}
+
+function returnFromVisit() {
+  const saved = shared(STATE_KEY);
+  const ret = saved?.visitReturnTo;
+  if (!ret || !findNode(layout(), WALL_ID)) {
+    notify({ title: "Space Wall", body: "No Visit or Compare snapshot to return to.", level: "info" });
+    return;
+  }
+  const prefs = getPrefs();
+  const reconciled = reconcileSlots(ret.slots, spaces(), panes(), agents(), {
+    mergeByName: prefs.merge,
+    perTerminal: ret.mode === "space" || ret.mode === "all",
+  });
+  if (!reconciled.length) return;
+  const nextTreeSpec = reconcileSplitTree(ret.splitTree, reconciled, { density: prefs.density, size: shared(SIZE_KEY) });
+  const nextSaved = {
+    ...saved,
+    slots: reconciled,
+    splitTree: nextTreeSpec,
+    customTree: Boolean(ret.customTree),
+    maximizedKey: ret.maximizedKey ?? null,
+    visitReturnTo: null,
+    visitBanner: null,
+  };
+  setShared(STATE_KEY, nextSaved);
+  const nextTree = buildWallTree(layout(), reconciled, prefs, shared(SIZE_KEY), {
+    splitTree: nextTreeSpec,
+    customTree: Boolean(ret.customTree),
+    maximizedKey: ret.maximizedKey ?? null,
+  });
+  run("layout.set", { layout: nextTree });
+  if (ret.focusTerminal) run("pane.focus", { terminal: ret.focusTerminal });
+}
+
+function keepVisitedWall() {
+  const saved = shared(STATE_KEY);
+  if (!saved?.visitReturnTo) return;
+  setShared(STATE_KEY, { ...saved, visitReturnTo: null, visitBanner: null });
+}
+
+function stepWallFocusHistory(delta) {
+  const hist = shared(FOCUS_HIST_KEY);
+  const liveSet = new Set(panes().map((p) => p.terminal).filter(Boolean));
+  const { target, history: nextHist } = stepFocusHistory(hist, delta, liveSet);
+  if (!target?.terminal) {
+    notify({ title: "Space Wall", body: delta < 0 ? "At start of focus history." : "At newest focus history entry.", level: "info" });
+    return;
+  }
+  setShared(FOCUS_HIST_KEY, nextHist);
+  const ag = agents().find((a) => a.address === target.terminal);
+  if (ag) jumpToAgent(ag);
+  else run("pane.focus", { terminal: target.terminal });
+}
+
+function applyTriageOp(termAddr, op, agentObj = null) {
+  if (!termAddr) return;
+  const cur = { ...(shared(TRIAGE_KEY) ?? {}) };
+  const prev = { ...(cur[termAddr] ?? {}) };
+  const now = Date.now();
+  const turn = Number(agentObj?.turn) || 0;
+  if (op === "settle") {
+    prev.settled = !prev.settled;
+    prev.settledTurn = turn;
+    prev.unread = false;
+  } else if (op === "snooze") {
+    prev.snoozeUntil = Number(prev.snoozeUntil) > now ? 0 : now + 15 * 60 * 1000;
+  } else if (op === "pin") {
+    prev.pinned = !prev.pinned;
+  } else if (op === "unread") {
+    prev.unread = !prev.unread;
+    if (prev.unread) prev.settled = false;
+  } else if (op === "clear") {
+    delete cur[termAddr];
+    setShared(TRIAGE_KEY, cur);
+    return;
+  }
+  cur[termAddr] = prev;
+  setShared(TRIAGE_KEY, cur);
+}
+
+function openTriageMenu(agent, displayLabel, anchor = null) {
+  closeActiveWallPopup();
+  const sz = shared(SIZE_KEY);
+  const w = Number(sz?.width) || 1280;
+  const h = Number(sz?.height) || 800;
+  const popupW = 224;
+  const x = anchor?.x !== undefined ? Math.max(12, Math.min(anchor.x, w - popupW - 12)) : 120;
+  const y = anchor?.y !== undefined ? Math.max(44, Math.min(anchor.y - 210, h - 250)) : h - 260;
+  const id = openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y },
+    props: { triageMenu: true, terminal: agent.address, spaceId: agent.space, label: displayLabel },
+  });
+  if (id) setShared(ACTIVE_POPUP_KEY, id);
+}
+
+function renderTriageMenu(view, p) {
+  const t = theme();
+  const ag = agents().find((a) => a.address === p.terminal);
+  const curMap = shared(TRIAGE_KEY) ?? {};
+  const tr = evaluateAgentTriage(ag ?? { status: "idle" }, curMap[p.terminal], Date.now());
+  const f = focused();
+  const canCompare = Boolean(f?.terminal && f.terminal !== p.terminal);
+
+  const rowBtn = (id, label, onClick, accent = false) =>
+    h_flex()
+      .id(id)
+      .w_full()
+      .h(26)
+      .px(8)
+      .rounded(5)
+      .items_center()
+      .cursor_pointer()
+      .text_size(11.5)
+      .text_color(accent ? t.accent : t.foreground)
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", stop)
+      .on_click(() => {
+        dismissPopup(p.overlay);
+        attempt(onClick);
+      })
+      .child(label);
+
+  return v_flex()
+    .id("space-wall-triage-menu")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          dismissPopup(p.overlay);
+        }
+      }),
+    )
+    .w_full()
+    .bg(t.popover)
+    .border(1)
+    .border_color(t.border)
+    .rounded(8)
+    .p(6)
+    .gap(2)
+    .child(div().px(8).py(3).text_size(11).font_semibold().text_color(t.muted).truncate().child(p.label || p.terminal))
+    .child(div().h(1).bg(t.border).my(2))
+    .child(
+      rowBtn("wall-tr-visit", "Visit (borrow tile + Back)", () => {
+        visitAgentOnWall({ terminal: p.terminal, spaceId: p.spaceId, name: p.label });
+      }, true),
+    )
+    .when(canCompare, (el) =>
+      el.child(
+        rowBtn("wall-tr-compare", "Compare 50/50 with focused", () => {
+          const spA = spaces().find((s) => s.tabs.some((tb) => panes().some((pn) => pn.tab === tb.id && pn.terminal === f.terminal)));
+          const lbls = wallLabels(shared("names.hidden") ? [] : terminals());
+          const nameA = lbls.get(f.terminal)?.name || spA?.name || "Current";
+          compareAgentsOnWall(
+            { terminal: f.terminal, spaceId: spA?.id ?? p.spaceId, name: nameA },
+            { terminal: p.terminal, spaceId: p.spaceId, name: p.label },
+          );
+        }),
+      ),
+    )
+    .child(div().h(1).bg(t.border).my(2))
+    .child(rowBtn("wall-tr-settle", tr.settled ? "Unsettle" : "Settle ✓ (hide until next turn)", () => applyTriageOp(p.terminal, "settle", ag)))
+    .child(rowBtn("wall-tr-snooze", tr.snoozed ? "Unsnooze" : "Snooze 15m", () => applyTriageOp(p.terminal, "snooze", ag)))
+    .child(rowBtn("wall-tr-pin", tr.pinned ? "Unpin ★" : "Pin to front ★", () => applyTriageOp(p.terminal, "pin", ag)))
+    .child(rowBtn("wall-tr-unread", tr.unread ? "Clear unread mark" : "Mark unread", () => applyTriageOp(p.terminal, "unread", ag)));
+}
+
+function openJumpPopup() {
+  closeActiveWallPopup();
+  const sz = shared(SIZE_KEY);
+  const w = Number(sz?.width) || 1280;
+  const popupW = 340;
+  const x = Math.max(12, Math.floor((w - popupW) / 2));
+  const id = openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y: 54 },
+    props: { jumpPopup: true },
+  });
+  if (id) setShared(ACTIVE_POPUP_KEY, id);
+}
+
+function renderJumpPopup(view, p) {
+  const t = theme();
+  const dark = isDarkHex(t.background);
+  const saved = shared(STATE_KEY);
+  const hints = assignJumpHints(saved?.slots ?? [], spaces());
+
+  const activateHint = (hint) => {
+    if (!hint) return;
+    dismissPopup(p.overlay);
+    if (hint.terminal) {
+      run("pane.focus", { terminal: hint.terminal });
+    }
+  };
+
+  return v_flex()
+    .id("space-wall-jump-popup")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          dismissPopup(p.overlay);
+          return;
+        }
+        const k = String(e.key || "").toUpperCase();
+        const match = hints.find((h) => h.key === k);
+        if (match) {
+          keyCx.stop_propagation();
+          attempt(() => activateHint(match));
+        }
+      }),
+    )
+    .w_full()
+    .bg(t.popover)
+    .border(1)
+    .border_color(t.border)
+    .rounded(10)
+    .p(10)
+    .gap(6)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .pb(4)
+        .border_b(1)
+        .border_color(t.border)
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Letter Jump — press any tile key"))
+        .child(div().text_size(10.5).text_color(t.dim).child("Esc")),
+    )
+    .child(
+      v_flex()
+        .gap(3)
+        .children(
+          hints.map((h) => {
+            const mColor = machineColorHex(h.machine, dark);
+            return h_flex()
+              .id(`wall-jump-key-${h.key}`)
+              .h(28)
+              .px(8)
+              .gap(8)
+              .rounded(6)
+              .items_center()
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click(() => attempt(() => activateHint(h)))
+              .child(
+                h_flex()
+                  .w(20)
+                  .h(20)
+                  .rounded(5)
+                  .bg(withAlpha(mColor, "28"))
+                  .border(1)
+                  .border_color(mColor)
+                  .items_center()
+                  .justify_center()
+                  .text_size(11)
+                  .font_bold()
+                  .text_color(mColor)
+                  .child(h.key),
+              )
+              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(h.name))
+              .child(div().text_size(10.5).text_color(t.dim).child(machineLabel(h.machine)));
+          }),
+        )
+        .when(!hints.length, (el) =>
+          el.child(div().py(8).text_size(11).text_color(t.dim).child("Open Space Wall first (Ctrl+Shift+A) to jump across tiles.")),
+        ),
+    );
+}
+
+function appendMayorMessage(role, text) {
+  const cur = Array.isArray(shared(MAYOR_CHAT_KEY)) ? shared(MAYOR_CHAT_KEY) : [];
+  const next = [...cur, { role, text: String(text || ""), at: Date.now() }].slice(-24);
+  setShared(MAYOR_CHAT_KEY, next);
+}
+
+function applyMayorActions(actions) {
+  for (const act of actions ?? []) {
+    if (!act || typeof act !== "object") continue;
+    if (act.kind === "wallCmd" && typeof act.cmd === "string") {
+      dispatchWallCommand(act.cmd);
+    } else if (act.kind === "setDensity" && typeof act.density === "string") {
+      refreshWallFromPrefs({ density: act.density });
+    } else if (act.kind === "visit" && typeof act.target === "string") {
+      visitAgentOnWall(act.target);
+    } else if (act.kind === "compare" && typeof act.a === "string" && typeof act.b === "string") {
+      compareAgentsOnWall(act.a, act.b);
+    } else if (act.kind === "visitBack") {
+      returnFromVisit();
+    } else if (act.kind === "visitKeep") {
+      keepVisitedWall();
+    } else if (act.kind === "openJump") {
+      openJumpPopup();
+    } else if (act.kind === "toggleFiles") {
+      cycleFilesDrawer();
+    } else if (act.kind === "resetWall") {
+      resetWallSlots();
+    } else if (act.kind === "constellation") {
+      setShared(CONSTELLATION_KEY, String(act.query ?? "").trim());
+    } else if (act.kind === "stageSet" && typeof act.value === "string") {
+      const v = act.value.toLowerCase();
+      if (v === "play" || v === "auto") setPrefs({ stageMotion: "auto" });
+      else if (v === "still" || v === "pause") setPrefs({ stageMotion: "still" });
+      else if (v === "off") setPrefs({ stageMotion: "off" });
+      else {
+        const st = shared(STAGE_KEY);
+        const match = (st?.acts ?? []).find(
+          (a) => a.id.toLowerCase().includes(v) || a.title.toLowerCase().includes(v) || a.author.toLowerCase().includes(v),
+        );
+        if (match) {
+          setPrefs({ stageMotion: "auto" });
+          setShared(STAGE_SELECT_KEY, { at: Date.now(), id: match.id });
+        }
+      }
+    } else if (act.kind === "triage" && typeof act.op === "string" && typeof act.target === "string") {
+      const hit = resolveAgentOrSpaceTarget(act.target);
+      if (hit?.terminal) {
+        applyTriageOp(hit.terminal, act.op, hit.agent ?? null);
+      }
+    }
+  }
+}
+
+function executeMayorInput(rawText) {
+  const text = String(rawText ?? "").trim();
+  if (!text) return;
+  appendMayorMessage("user", text);
+
+  // 1) Instant <5ms deterministic local Space Wall execution
+  const local = parseMayorCommand(text);
+  if (local.handled) {
+    try {
+      applyMayorActions(local.actions);
+      appendMayorMessage("mayor", local.reply);
+    } catch (e) {
+      appendMayorMessage("mayor", `Hit a snag: ${String(e?.message ?? e)}`);
+    }
+    return;
+  }
+
+  // 2) Free-form natural language -> hand off to optional 0px `mayor-feed` fast LLM
+  const prof = getMayorProfile();
+  if (!prof.hasBackend) {
+    appendMayorMessage("mayor", `No LLM backend connected yet. ${parseMayorCommand("help").reply}`);
+    return;
+  }
+  const sp = spaces();
+  const ag = agents();
+  const labels = wallLabels(shared("names.hidden") ? [] : terminals());
+  const ctxSnap = {
+    spaces: sp.map((s) => ({ name: s.name, machine: machineLabel(s.machine) })).slice(0, 20),
+    agents: ag.map((a) => ({
+      name: labels.get(a.address)?.name || a.space_name || a.address,
+      space: a.space_name || "",
+      status: a.status,
+      address: a.address,
+    })).slice(0, 30),
+    quota: summarizeQuotaBadges(shared(QUOTA_KEY), Date.now()).map((b) => ({
+      short: b.short,
+      remainingPct: b.remainingPct,
+    })),
+    stageActs: (shared(STAGE_KEY)?.acts ?? []).map((a) => a.id),
+  };
+  setShared(MAYOR_REQ_KEY, { id: `m-${Date.now()}`, prompt: text, context: ctxSnap, at: Date.now() });
+}
+
+function openMayorPopup(anchor = null) {
+  closeActiveWallPopup();
+  const sz = shared(SIZE_KEY);
+  const w = Number(sz?.width) || 1280;
+  const popupW = Math.min(430, Math.max(320, Math.floor(w - 32)));
+  const x = anchor?.x !== undefined ? Math.max(12, Math.min(anchor.x - popupW + 80, w - popupW - 12)) : Math.max(12, Math.floor((w - popupW) / 2));
+  const id = openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y: 42 },
+    props: { mayorPopup: true },
+  });
+  if (id) setShared(ACTIVE_POPUP_KEY, id);
+}
+
+function renderMayorPopup(view, p) {
+  const t = theme();
+  const prof = getMayorProfile();
+  const msgs = Array.isArray(shared(MAYOR_CHAT_KEY)) ? shared(MAYOR_CHAT_KEY) : [];
+  const busy = Boolean(shared(MAYOR_BUSY_KEY)?.busy);
+
+  const submitDraft = () => {
+    const draft = readInputDraft(view?.mayorInput).trim();
+    if (!draft) return;
+    try {
+      view.mayorInput.set_value("");
+    } catch {}
+    attempt(() => executeMayorInput(draft));
+  };
+  if (view) view._submitMayor = submitDraft;
+
+  const quickChip = (id, label, cmdText) =>
+    h_flex()
+      .id(id)
+      .h(20)
+      .px(7)
+      .rounded(5)
+      .bg(t.raised)
+      .border(1)
+      .border_color(t.border)
+      .items_center()
+      .flex_none()
+      .cursor_pointer()
+      .text_size(10.5)
+      .text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground).border_color(t.accent))
+      .on_mouse_down("left", stop)
+      .on_click(() => attempt(() => executeMayorInput(cmdText)))
+      .child(label);
+
+  const bubbleRows = msgs.slice(-12).map((m, i) => {
+    const isUser = m.role === "user";
+    return h_flex()
+      .id(`wall-mayor-msg-${i}`)
+      .w_full()
+      .when(isUser, (el) => el.justify_end())
+      .child(
+        div()
+          .max_w(340)
+          .px(9)
+          .py(6)
+          .rounded(8)
+          .bg(isUser ? withAlpha(t.accent, "22") : t.raised)
+          .border(1)
+          .border_color(isUser ? withAlpha(t.accent, "55") : t.border)
+          .text_size(11.5)
+          .text_color(t.foreground)
+          .child(m.text),
+      );
+  });
+
+  return v_flex()
+    .id("space-wall-mayor-popup")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          dismissPopup(p.overlay);
+        }
+      }),
+    )
+    .w_full()
+    .bg(t.popover)
+    .border(1)
+    .border_color(t.border)
+    .rounded(10)
+    .p(10)
+    .gap(8)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .pb(6)
+        .border_b(1)
+        .border_color(t.border)
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(renderMayorAvatar(prof, 30))
+            .child(
+              v_flex()
+                .gap(1)
+                .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`${prof.name} · Ground Control`))
+                .child(
+                  div()
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child(prof.hasBackend ? `${prof.role} · Instant + Fast AI online` : `${prof.role} · Instant command mode`),
+                ),
+            ),
+        )
+        .child(
+          h_flex()
+            .gap(4)
+            .items_center()
+            .when(msgs.length > 0, (el) =>
+              el.child(
+                h_flex()
+                  .id("wall-mayor-clear")
+                  .h(20)
+                  .px(6)
+                  .rounded(5)
+                  .items_center()
+                  .cursor_pointer()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_mouse_down("left", stop)
+                  .on_click(() => setShared(MAYOR_CHAT_KEY, []))
+                  .child("Clear"),
+              ),
+            )
+            .child(
+              h_flex()
+                .id("wall-mayor-close")
+                .size(22)
+                .rounded(6)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => dismissPopup(p.overlay))
+                .child(svg("mods/pane/close.svg").size(12)),
+            ),
+        ),
+    )
+    .child(
+      h_flex()
+        .gap(4)
+        .overflow_x_scrollbar()
+        .child(quickChip("wall-mq-2x2", "2×2", "2x2"))
+        .child(quickChip("wall-mq-3x2", "3×2", "3x2"))
+        .child(quickChip("wall-mq-focus", "Focus", "focus"))
+        .child(quickChip("wall-mq-jump", "Jump", "jump"))
+        .child(quickChip("wall-mq-files", "Files", "files"))
+        .child(quickChip("wall-mq-quota", "Quota", "quota"))
+        .child(quickChip("wall-mq-back", "← Back", "back")),
+    )
+    .child(
+      v_flex()
+        .max_h(230)
+        .min_h(110)
+        .gap(5)
+        .overflow_y_scrollbar()
+        .children(bubbleRows)
+        .when(!bubbleRows.length, (el) =>
+          el.child(
+            div()
+              .py(12)
+              .px(4)
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(`Ground Control ready — type "2x2", "3x2", "visit <name>", "compare A B", "stage moonrise", or ask anything!`),
+          ),
+        )
+        .when(busy, (el) =>
+          el.child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .px(4)
+              .text_size(11)
+              .text_color(t.muted)
+              .child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.accent).spin(900))
+              .child(`${prof.name} is thinking…`),
+          ),
+        ),
+    )
+    .when(Boolean(view?.mayorInput), (el) =>
+      el.child(
+        h_flex()
+          .w_full()
+          .h(30)
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .h_full()
+              .px(8)
+              .rounded(6)
+              .bg(t.raised)
+              .border(1)
+              .border_color(t.accent)
+              .items_center()
+              .child(Input.new(view.mayorInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground)),
+          )
+          .child(
+            h_flex()
+              .id("wall-mayor-send")
+              .h(30)
+              .px(10)
+              .rounded(6)
+              .bg(withAlpha(t.accent, "24"))
+              .items_center()
+              .cursor_pointer()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.accent)
+              .hover((s) => s.bg(withAlpha(t.accent, "38")))
+              .on_mouse_down("left", stop)
+              .on_click(() => submitDraft())
+              .child("Go ↵"),
+          ),
+      ),
     );
 }
 
@@ -6830,10 +7869,13 @@ export default class SpaceWall extends View {
     if (p.loungeList) {
       if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
       this.quickJumpIdx = 0;
+      this.quickJumpKey = null;
       this._quickJumpCount = 0;
+      this._quickJumpItems = [];
       this.quickJumpInput = InputState.new({ placeholder: "Jump to agent, tab, or space…" });
       this.quickJumpInput.on("change", (_e, eventCx) => {
         this.quickJumpIdx = 0;
+        this.quickJumpKey = null;
         eventCx.notify();
       });
       this.quickJumpInput.on("submit", () => attempt(() => this._commitQuickJump?.()));
@@ -6842,6 +7884,37 @@ export default class SpaceWall extends View {
         if (this.quickJumpInput) this.quickJumpInput.focus();
       });
       this.handle = cx.focus_handle();
+      return;
+    }
+    if (p.mayorPopup) {
+      if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
+      this._lastMayorResId = shared(MAYOR_RES_KEY)?.id ?? "";
+      this.mayorInput = InputState.new({ placeholder: `Tell ${getMayorProfile().name}: 2x2, visit Gage, compare A B…` });
+      this.mayorInput.on("change", (_e, eventCx) => eventCx.notify());
+      this.mayorInput.on("submit", () => attempt(() => this._submitMayor?.()));
+      this.mayorInput.focus();
+      cx.timer.after(150, () => {
+        if (this.mayorInput) this.mayorInput.focus();
+      });
+      // Poll for async mayor-feed fast-LLM replies while Ground Control is open
+      cx.timer.every(250, (tickCx) => {
+        const res = shared(MAYOR_RES_KEY);
+        if (res?.id && res.id !== this._lastMayorResId) {
+          this._lastMayorResId = res.id;
+          if (Array.isArray(res.actions) && res.actions.length) {
+            attempt(() => applyMayorActions(res.actions));
+          }
+          if (res.reply) appendMayorMessage("mayor", res.reply);
+          tickCx.notify();
+        }
+      });
+      this.handle = cx.focus_handle();
+      return;
+    }
+    if (p.jumpPopup || p.triageMenu) {
+      if (p.overlay) setShared(ACTIVE_POPUP_KEY, p.overlay);
+      this.handle = cx.focus_handle();
+      this.handle.focus();
       return;
     }
     if (p.viewMenu || p.tabList) {
@@ -6928,9 +8001,61 @@ export default class SpaceWall extends View {
       if (p.bar) {
         this.stageEpoch = Date.now();
         this._lastStageKey = "";
-        // Silent, visibility-gated titlebar stage animation tick (only redraws on frame change)
+        this._wasVisible = window()?.visible !== false;
+        this._hiddenAt = 0;
+        this._hiddenSnap = null;
+        this._lastFocusedTerm = focused()?.terminal ?? null;
+        // Silent, visibility-gated titlebar stage animation tick + Since-You-Left / Focus-History / done-debounce tracker
         cx.timer.every(250, (tickCx) => {
-          if (checking() || window()?.visible === false) return;
+          if (checking()) return;
+          const vis = window()?.visible !== false;
+          if (!vis && this._wasVisible) {
+            this._wasVisible = false;
+            this._hiddenAt = Date.now();
+            const snap = {};
+            for (const a of agents()) snap[a.address] = a.status || "idle";
+            this._hiddenSnap = snap;
+          } else if (vis && !this._wasVisible) {
+            this._wasVisible = true;
+            if (this._hiddenSnap && Date.now() - this._hiddenAt >= 60000) {
+              const changed = computeSinceYouLeft(this._hiddenSnap, agents());
+              if (changed.length) {
+                const prev = Array.isArray(shared(SINCE_LEFT_KEY)) ? shared(SINCE_LEFT_KEY) : [];
+                setShared(SINCE_LEFT_KEY, [...new Set([...prev, ...changed])]);
+                tickCx.notify();
+              }
+            }
+            this._hiddenSnap = null;
+          }
+          if (!vis) return;
+
+          // Track focus history & clear Since-You-Left mark on focus
+          const curFocus = focused()?.terminal ?? null;
+          if (curFocus && curFocus !== this._lastFocusedTerm) {
+            this._lastFocusedTerm = curFocus;
+            setShared(FOCUS_HIST_KEY, pushFocusHistory(shared(FOCUS_HIST_KEY), { terminal: curFocus }));
+            const unseen = Array.isArray(shared(SINCE_LEFT_KEY)) ? shared(SINCE_LEFT_KEY) : [];
+            if (unseen.includes(curFocus)) {
+              setShared(SINCE_LEFT_KEY, unseen.filter((a) => a !== curFocus));
+            }
+          }
+
+          // Maintain 2s done-debounce timestamps
+          const agList = agents();
+          const ds = { ...(shared(DONE_SINCE_KEY) ?? {}) };
+          let dsChanged = false;
+          const nowMs = Date.now();
+          for (const a of agList) {
+            if (a.status === "done" && !ds[a.address]) {
+              ds[a.address] = nowMs;
+              dsChanged = true;
+            } else if (a.status !== "done" && ds[a.address]) {
+              delete ds[a.address];
+              dsChanged = true;
+            }
+          }
+          if (dsChanged) setShared(DONE_SINCE_KEY, ds);
+
           const prefs = getPrefs();
           if (prefs.stageMotion !== "auto") return;
           const act = getActiveStageAct();
@@ -6948,7 +8073,7 @@ export default class SpaceWall extends View {
       });
       return;
     }
-    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu || p.tabList || p.loungeList || p.quotaPopup || p.stagePopup) return;
+    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu || p.tabList || p.loungeList || p.quotaPopup || p.stagePopup || p.mayorPopup || p.jumpPopup || p.triageMenu) return;
     cx.spawn(async () => {
       attempt(() => toggle("spaces"));
       if (p.overlay) closeOverlay(p.overlay);
@@ -7001,6 +8126,9 @@ export default class SpaceWall extends View {
     if (p.loungeList) return renderLoungeListPopup(this, p);
     if (p.quotaPopup) return renderQuotaPopup(this, p);
     if (p.stagePopup) return renderStagePopup(this, p);
+    if (p.mayorPopup) return renderMayorPopup(this, p);
+    if (p.jumpPopup) return renderJumpPopup(this, p);
+    if (p.triageMenu) return renderTriageMenu(this, p);
     if (p.lounge) return renderCatLounge();
     if (p.picker) return renderSpacePicker(this, p);
     if (p.newTab) return renderNewTabMenu(this, p);
