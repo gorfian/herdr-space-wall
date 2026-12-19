@@ -49,6 +49,7 @@ import {
   catStateFor,
   clampFontSize,
   cloneSplitTree,
+  compressPixelRuns,
   computeTreeRects,
   contrastTextOn,
   createWallSnapshot,
@@ -60,12 +61,16 @@ import {
   equalizeSplitTree,
   estimateTabPillWidth,
   extractNodeWeights,
+  extractZeroPxMods,
   filterQuickJumpItems,
   findLeafBySlotKey,
   findSpawnedTerminal,
   findSplitNode,
   fitTabBudgetsForWidth,
+  formatAgeShort,
   formatElapsed,
+  formatQuotaCountdown,
+  formatQuotaResetLocal,
   groupItemsByMachine,
   groupSpacesByMachine,
   groupSpacesForWall,
@@ -107,9 +112,11 @@ import {
   resolveCompanionAvatar,
   resolveSnapshotToLive,
   resolveSpaceSpecList,
+  selectStageFrame,
   slotKeyOf,
   slotOwnsSpace,
   suggestUniqueSpaceName,
+  summarizeQuotaBadges,
   swapRunSiblings,
   switchCardTerminal,
   syncTreeWeights,
@@ -136,6 +143,11 @@ const SNAPSHOTS_KEY = "space-wall.snapshots";
 const LAST_WALL_KEY = "space-wall.last-wall";
 const ACTIVE_POPUP_KEY = "space-wall.active-popup";
 const TILE_DRAG_KEY = "space-wall.tile-drag";
+const QUOTA_KEY = "space-wall.quota";
+const QUOTA_REFRESH_KEY = "space-wall.quota.refresh";
+const QUOTA_BUSY_KEY = "space-wall.quota.busy";
+const STAGE_KEY = "space-wall.stage";
+const STAGE_SELECT_KEY = "space-wall.stage.select";
 const KNOWN_AGENTS_KEY = "new-menu.agents";
 const MAX_HISTORY = 30;
 const MAX_SNAPSHOTS = 12;
@@ -423,6 +435,8 @@ function getPrefs() {
   const loungeMode = raw.loungeMode === "attention" || raw.loungeMode === "off" ? raw.loungeMode : "all";
   const pack = normalizePack(raw.pack, raw.cats !== false);
   const lastPack = normalizePack(raw.lastPack, true);
+  const quotaDisplay = raw.quotaDisplay === "used" ? "used" : "remaining";
+  const stageMotion = raw.stageMotion === "still" || raw.stageMotion === "off" ? raw.stageMotion : "auto";
   return {
     fontSize: clampFontSize(raw.fontSize ?? DEFAULT_FONT_SIZE),
     filter: raw.filter === "all" ? "all" : "agents",
@@ -432,6 +446,8 @@ function getPrefs() {
     cats: pack !== "off",
     loungeMode,
     merge: raw.merge !== false,
+    quotaDisplay,
+    stageMotion,
   };
 }
 
@@ -455,6 +471,8 @@ function setPrefs(patch) {
   next.density = normalizeDensity(next.density);
   next.loungeMode = next.loungeMode === "attention" || next.loungeMode === "off" ? next.loungeMode : "all";
   next.merge = next.merge !== false;
+  next.quotaDisplay = next.quotaDisplay === "used" ? "used" : "remaining";
+  next.stageMotion = next.stageMotion === "still" || next.stageMotion === "off" ? next.stageMotion : "auto";
   setShared(PREFS_KEY, next);
   return next;
 }
@@ -717,6 +735,13 @@ function buildWallTree(baseRoot, slots, prefs, size, { splitTree = null, customT
       size: { px: 34 },
       content: { mod: WALL_ID, props: { lounge: true } },
     });
+  }
+
+  // Keep 0px background helper mods (e.g. desktop-notifications, quota-feed, stage-feed) alive while Space Wall is active.
+  const savedLayout = shared(STATE_KEY);
+  const bgSource = savedLayout?.children ? { children: savedLayout.children } : baseRoot;
+  for (const bgMod of extractZeroPxMods(bgSource, WALL_ID)) {
+    rootChildren.push(bgMod);
   }
 
   next.children = rootChildren;
@@ -2078,6 +2103,8 @@ const COMMANDS = {
   maximize: () => toggleMaximizeForSlot(-1),
   next_attention: () => jumpToNextAttention(),
   quick_jump: () => openQuickJumpPopup(),
+  quota: () => openQuotaPopup(),
+  stage: () => openStagePopup(),
   next_tab: () => cycleFocusedTileTab(1),
   prev_tab: () => cycleFocusedTileTab(-1),
   equalize: () => equalizeWall(),
@@ -2148,7 +2175,7 @@ function machineChip(machine, dark = false, compact = true) {
     .child(div().text_size(9.5).font_semibold().text_color(color).child(label));
 }
 
-function renderTopBar() {
+function renderTopBar(view = null) {
   const t = theme();
   const w = window();
   const mac = w?.platform === "macos";
@@ -2276,7 +2303,7 @@ function renderTopBar() {
     // Left: Brand + tile count + attention chips
     .child(
       h_flex()
-        .flex_1()
+        .flex_none()
         .min_w(0)
         .gap(8)
         .items_center()
@@ -2374,6 +2401,14 @@ function renderTopBar() {
               .child(div().text_size(11).font_medium().text_color(t.muted).child(`${done.length} done`)),
           ),
         ),
+    )
+    // Center: optional Titlebar Stage flanked by generous window_drag spacers
+    .child(div().flex_1().min_w(12))
+    .when(Boolean(renderStageStrip(t, prefs, view, w)), (el) => el.child(renderStageStrip(t, prefs, view, w)))
+    .child(div().flex_1().min_w(12))
+    // Fallback quota pill in top bar only when bottom Lounge dock is hidden
+    .when(!(prefs.cats && prefs.loungeMode !== "off") && Boolean(renderQuotaPill(t, prefs, { inTopBar: true })), (el) =>
+      el.child(renderQuotaPill(t, prefs, { inTopBar: true })),
     )
     // Right controls: unified 3-style vocabulary (segmented · ghost · 1 quiet accent)
     .child(
@@ -3304,6 +3339,16 @@ function renderCatLounge() {
               .child(attentionOnly && ag.length > 0 ? "All caught up — no agents need attention." : "All quiet — no live agents yet."),
           ),
         ),
+    )
+    .when(Boolean(renderQuotaPill(t, prefs)), (el) =>
+      el.child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .flex_none()
+          .child(div().w(1).h(14).bg(t.border))
+          .child(renderQuotaPill(t, prefs)),
+      ),
     );
 }
 
@@ -5894,6 +5939,633 @@ function computeQuickJumpMatches(query, { sp, ps, ag, labels }) {
   return filterQuickJumpItems(entries, query);
 }
 
+function quotaToneColor(t, tone) {
+  if (tone === "crit") return t.blocked;
+  if (tone === "warn") return t.working;
+  if (tone === "ok") return t.done;
+  return t.dim;
+}
+
+function renderQuotaPill(t, prefs, { inTopBar = false } = {}) {
+  const payload = shared(QUOTA_KEY);
+  const badges = summarizeQuotaBadges(payload, Date.now());
+  if (!badges.length) return null;
+  const busy = Boolean(shared(QUOTA_BUSY_KEY)?.busy);
+  const showUsed = prefs?.quotaDisplay === "used";
+  const age = formatAgeShort(payload?.updated_epoch, Date.now());
+  const fullTip = [
+    `Provider Quota (${showUsed ? "% used" : "% remaining"}${age ? ` · updated ${age}` : ""})`,
+    ...badges.map((b) => b.tooltip),
+    "Click for full dashboard & reset timers",
+  ].join("\n");
+
+  const items = [];
+  for (let i = 0; i < badges.length; i++) {
+    const b = badges[i];
+    const val = showUsed ? b.usedPct : b.remainingPct;
+    const toneColor = quotaToneColor(t, b.tone);
+    if (i > 0) {
+      items.push(div().text_size(10).text_color(t.border).child("·"));
+    }
+    items.push(
+      h_flex()
+        .gap(3)
+        .items_center()
+        .flex_none()
+        .child(div().size(6).rounded(3).bg(b.remainingPct !== null ? b.accent : t.dim))
+        .child(div().text_size(10.5).font_medium().text_color(t.muted).child(b.short))
+        .child(
+          div()
+            .text_size(10.5)
+            .font_semibold()
+            .text_color(b.tone === "ok" ? t.foreground : toneColor)
+            .child(val !== null ? `${val}%` : "—"),
+        ),
+    );
+  }
+
+  const idSuffix = inTopBar ? "-top" : "";
+  return h_flex()
+    .h(22)
+    .rounded(6)
+    .bg(withAlpha(t.raised, "cc"))
+    .border(1)
+    .border_color(t.border)
+    .items_center()
+    .flex_none()
+    .overflow_hidden()
+    .child(
+      h_flex()
+        .id(`wall-quota-pill${idSuffix}`)
+        .h_full()
+        .pl(8)
+        .pr(6)
+        .gap(5)
+        .items_center()
+        .flex_none()
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(fullTip)
+        .on_mouse_down("left", stop)
+        .on_click((e) => attempt(() => openQuotaPopup(e?.position ?? null)))
+        .children(items),
+    )
+    .child(div().w(1).h(12).flex_none().bg(t.border))
+    .child(
+      h_flex()
+        .id(`wall-quota-pill-refresh${idSuffix}`)
+        .h_full()
+        .px(5)
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .cursor_pointer()
+        .text_size(11)
+        .text_color(busy ? t.accent : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(
+          busy
+            ? "Refreshing provider quotas…"
+            : "Refresh quota now (0 tokens · Shift-click to also probe Claude & Fable)",
+        )
+        .on_mouse_down("left", stop)
+        .on_click((e, clickCx) => {
+          clickCx?.stop_propagation?.();
+          triggerQuotaRefresh({ probeClaude: Boolean(e?.modifiers?.shift) });
+        })
+        .child(
+          busy
+            ? svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.accent).spin(900)
+            : div().text_size(11).child("↻"),
+        ),
+    );
+}
+
+function openQuotaPopup(anchor = null) {
+  closeActiveWallPopup();
+  const sz = shared(SIZE_KEY);
+  const w = Number(sz?.width) || 1280;
+  const h = Number(sz?.height) || 800;
+  const popupW = Math.min(410, Math.max(300, Math.floor(w - 32)));
+  const estH = 510;
+  const x = anchor?.x !== undefined ? Math.max(12, Math.min(anchor.x - popupW + 60, w - popupW - 12)) : Math.max(12, w - popupW - 16);
+  const y = anchor?.y !== undefined ? Math.max(44, Math.min(anchor.y - estH, h - estH - 42)) : Math.max(44, h - estH - 44);
+  const id = openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y },
+    props: { quotaPopup: true },
+  });
+  if (id) setShared(ACTIVE_POPUP_KEY, id);
+}
+
+function triggerQuotaRefresh({ probeClaude = false } = {}) {
+  setShared(QUOTA_REFRESH_KEY, { at: Date.now(), probeClaude: Boolean(probeClaude) });
+}
+
+function renderQuotaPopup(view, p) {
+  const t = theme();
+  const prefs = getPrefs();
+  const showUsed = prefs.quotaDisplay === "used";
+  const payload = shared(QUOTA_KEY);
+  const busyInfo = shared(QUOTA_BUSY_KEY) ?? {};
+  const busy = Boolean(busyInfo.busy);
+  const nowMs = Date.now();
+  const badges = summarizeQuotaBadges(payload, nowMs);
+  const age = formatAgeShort(payload?.updated_epoch, nowMs);
+
+  const toggleBtn = (id, label, active, mode) =>
+    h_flex()
+      .id(id)
+      .h(20)
+      .px(7)
+      .rounded(5)
+      .items_center()
+      .cursor_pointer()
+      .text_size(10.5)
+      .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_semibold())
+      .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_mouse_down("left", stop)
+      .on_click(() => setPrefs({ quotaDisplay: mode }))
+      .child(label);
+
+  const providerCards = badges.map((prov) => {
+    const visibleWins = prov.windows.filter((w) => !(w.secondary && w.remainingPct === 100 && w.resetsEpoch === null));
+    const winRows = visibleWins.map((w) => {
+      const rem = w.remainingPct ?? 0;
+      const used = w.usedPct ?? 0;
+      const barPct = Math.max(0, Math.min(100, showUsed ? used : rem));
+      const barColor = quotaToneColor(t, w.tone);
+      const resetLocal = w.resetsEpoch ? formatQuotaResetLocal(w.resetsEpoch) : "";
+      const resetCount = w.resetsEpoch ? formatQuotaCountdown(w.resetsEpoch, nowMs) : "";
+      const deltaStr =
+        w.delta1h !== null && w.delta1h !== 0
+          ? `${w.delta1h > 0 ? "+" : ""}${Math.round(w.delta1h)}%/1h`
+          : "";
+      return v_flex()
+        .gap(3)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(div().text_size(11).text_color(t.foreground).child(w.label))
+            .child(
+              h_flex()
+                .gap(5)
+                .items_center()
+                .child(
+                  div()
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(w.tone === "ok" ? t.foreground : barColor)
+                    .child(showUsed ? `${Math.round(used)}% used` : `${Math.round(rem)}% left`),
+                )
+                .child(
+                  div()
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child(showUsed ? `(${Math.round(rem)}% left)` : `(${Math.round(used)}% used)`),
+                )
+                .when(Boolean(deltaStr), (el) =>
+                  el.child(div().text_size(10).text_color(w.delta1h < 0 ? t.working : t.done).child(deltaStr)),
+                ),
+            ),
+        )
+        .child(
+          h_flex()
+            .w_full()
+            .h(5)
+            .rounded(3)
+            .bg(t.border)
+            .overflow_hidden()
+            .when(barPct > 0, (el) =>
+              el.child(div().h_full().flex_grow(barPct).flex_basis(0).rounded(3).bg(barColor)),
+            )
+            .when(barPct < 100, (el) =>
+              el.child(div().h_full().flex_grow(100 - barPct).flex_basis(0)),
+            ),
+        )
+        .when(Boolean(resetLocal || resetCount), (el) =>
+          el.child(
+            div()
+              .text_size(10)
+              .text_color(t.muted)
+              .child(`Resets ${resetLocal}${resetCount ? ` · ${resetCount}` : ""}`),
+          ),
+        );
+    });
+
+    const provAge = formatAgeShort(prov.observedEpoch, nowMs);
+    return v_flex()
+      .p(9)
+      .gap(6)
+      .rounded(8)
+      .bg(t.raised)
+      .border(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(div().size(8).rounded(4).bg(prov.accent))
+              .child(div().text_size(12).font_semibold().text_color(t.foreground).child(prov.label)),
+          )
+          .when(Boolean(prov.meta || provAge), (el) =>
+            el.child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child([prov.meta, provAge].filter(Boolean).join(" · ")),
+            ),
+          ),
+      )
+      .when(winRows.length > 0, (el) => el.children(winRows))
+      .when(winRows.length === 0, (el) =>
+        el.child(div().text_size(11).text_color(t.dim).child(prov.meta || "No quota snapshot yet.")),
+      );
+  });
+
+  return v_flex()
+    .id("space-wall-quota-popup")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          dismissPopup(p.overlay);
+        }
+      }),
+    )
+    .w_full()
+    .bg(t.popover)
+    .border(1)
+    .border_color(t.border)
+    .rounded(10)
+    .p(10)
+    .gap(8)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .gap(6)
+        .pb(6)
+        .border_b(1)
+        .border_color(t.border)
+        .child(
+          v_flex()
+            .gap(1)
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Provider Quota"))
+            .child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(age ? `Updated ${age} · live countdowns` : "Waiting for quota-feed"),
+            ),
+        )
+        .child(
+          h_flex()
+            .gap(4)
+            .items_center()
+            .child(
+              h_flex()
+                .p(2)
+                .gap(2)
+                .rounded(6)
+                .bg(t.raised)
+                .border(1)
+                .border_color(t.border)
+                .child(toggleBtn("wall-q-rem", "Left", !showUsed, "remaining"))
+                .child(toggleBtn("wall-q-used", "Used", showUsed, "used")),
+            )
+            .child(
+              h_flex()
+                .id("wall-quota-close")
+                .size(22)
+                .rounded(6)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => dismissPopup(p.overlay))
+                .child(svg("mods/pane/close.svg").size(12)),
+            ),
+        ),
+    )
+    .child(
+      v_flex()
+        .gap(6)
+        .children(providerCards)
+        .when(!providerCards.length, (el) =>
+          el.child(
+            div()
+              .py(12)
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child("No quota feed active. Add the 0px quota-feed mod to your Herdr layout."),
+          ),
+        ),
+    )
+    .child(
+      h_flex()
+        .pt(4)
+        .items_center()
+        .justify_between()
+        .gap(6)
+        .child(
+          h_flex()
+            .id("wall-quota-refresh")
+            .h(24)
+            .px(9)
+            .gap(5)
+            .rounded(6)
+            .bg(withAlpha(t.accent, "1c"))
+            .items_center()
+            .cursor_pointer()
+            .text_size(11)
+            .font_semibold()
+            .text_color(t.accent)
+            .hover((s) => s.bg(withAlpha(t.accent, "30")))
+            .tooltip("0-token refresh: agy usage + Codex sessions + passive Claude cache")
+            .on_mouse_down("left", stop)
+            .on_click(() => triggerQuotaRefresh({ probeClaude: false }))
+            .when(busy && !busyInfo.probeClaude, (el) =>
+              el.child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.accent).spin(900)),
+            )
+            .child(busy && !busyInfo.probeClaude ? "Refreshing…" : "↻ Refresh (0 tok)"),
+        )
+        .child(
+          h_flex()
+            .id("wall-quota-probe-claude")
+            .h(24)
+            .px(9)
+            .gap(5)
+            .rounded(6)
+            .bg(t.raised)
+            .border(1)
+            .border_color(t.border)
+            .items_center()
+            .cursor_pointer()
+            .text_size(11)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Run a tiny Claude Haiku probe to refresh live Claude + Fable buckets")
+            .on_mouse_down("left", stop)
+            .on_click(() => triggerQuotaRefresh({ probeClaude: true }))
+            .when(busy && Boolean(busyInfo.probeClaude), (el) =>
+              el.child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.accent).spin(900)),
+            )
+            .child(busy && Boolean(busyInfo.probeClaude) ? "Probing…" : "↻ Probe Claude & Fable"),
+        ),
+    );
+}
+
+function getActiveStageAct() {
+  const data = shared(STAGE_KEY);
+  if (!data || typeof data !== "object") return null;
+  if (data.active === "off") return null;
+  const acts = Array.isArray(data.acts) ? data.acts : [];
+  if (!acts.length) return null;
+  return acts.find((a) => a.id === data.active) ?? acts[0] ?? null;
+}
+
+function renderPixelFrame(frameRows, palette, cellPx = 2) {
+  const rowCount = Math.max(1, frameRows.length);
+  const maxPxForHeight = Math.max(1, Math.floor(24 / rowCount));
+  const px = Math.max(1, Math.min(4, Number(cellPx) || 2, maxPxForHeight));
+  return v_flex()
+    .items_center()
+    .justify_center()
+    .flex_none()
+    .children(
+      frameRows.map((row) =>
+        h_flex()
+          .h(px)
+          .flex_none()
+          .children(
+            compressPixelRuns(row, palette).map((run) => {
+              const cell = div().w(run.len * px).h(px).flex_none();
+              return run.color ? cell.bg(run.color) : cell;
+            }),
+          ),
+      ),
+    );
+}
+
+function renderStageStrip(t, prefs, view, w) {
+  if (prefs?.stageMotion === "off") return null;
+  const sz = shared(SIZE_KEY);
+  const winW = Number(sz?.width) || Number(w?.width) || 1280;
+  if (winW < 980) return null; // Keep narrow titlebars uncluttered and draggable
+  const act = getActiveStageAct();
+  if (!act) return null;
+
+  const isVisible = window()?.visible !== false;
+  const reducedMotion = prefs?.stageMotion === "still" || !isVisible;
+  const elapsed = view?.stageEpoch ? Date.now() - view.stageEpoch : 0;
+  const frame = selectStageFrame(act, elapsed, { reducedMotion });
+  if (!frame) return null;
+
+  const content =
+    act.kind === "pixels"
+      ? renderPixelFrame(frame, act.palette ?? {}, act.cell_px ?? 2)
+      : v_flex()
+          .items_center()
+          .justify_center()
+          .children(
+            (Array.isArray(frame) ? frame : [String(frame)]).map((line) =>
+              div().text_size(10.5).text_color(t.muted).child(String(line)),
+            ),
+          );
+
+  const tip = [
+    `${act.title} — by ${act.author}`,
+    act.caption ? act.caption : null,
+    `Mode: ${prefs?.stageMotion === "still" ? "Still (reduced motion)" : "Playing"} · Click to switch acts or pause`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const stageBg =
+    typeof act.bg === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(act.bg) ? act.bg : withAlpha(t.raised, "88");
+  return h_flex()
+    .id("wall-stage-strip")
+    .h(28)
+    .px(10)
+    .gap(8)
+    .rounded(7)
+    .bg(stageBg)
+    .border(1)
+    .border_color(withAlpha(t.border, "99"))
+    .items_center()
+    .justify_center()
+    .flex_none()
+    .cursor_pointer()
+    .hover((s) => s.border_color(t.accent))
+    .tooltip(tip)
+    .on_mouse_down("left", stop)
+    .on_click((e) => attempt(() => openStagePopup(e?.position ?? null)))
+    .child(content)
+    .when(Boolean(act.caption), (el) =>
+      el.child(div().text_size(10).text_color(t.dim).child(act.caption)),
+    );
+}
+
+function openStagePopup(anchor = null) {
+  closeActiveWallPopup();
+  const sz = shared(SIZE_KEY);
+  const w = Number(sz?.width) || 1280;
+  const popupW = 300;
+  const x = anchor?.x !== undefined ? Math.max(12, Math.min(anchor.x - popupW / 2, w - popupW - 12)) : Math.max(12, Math.floor((w - popupW) / 2));
+  const y = 40;
+  const id = openOverlay({
+    mod: WALL_ID,
+    kind: "popup",
+    width: popupW,
+    at: { x, y },
+    props: { stagePopup: true },
+  });
+  if (id) setShared(ACTIVE_POPUP_KEY, id);
+}
+
+function renderStagePopup(view, p) {
+  const t = theme();
+  const prefs = getPrefs();
+  const data = shared(STAGE_KEY) ?? {};
+  const acts = Array.isArray(data.acts) ? data.acts : [];
+  const activeId = data.active ?? null;
+
+  const motionBtn = (id, label, mode) =>
+    h_flex()
+      .id(id)
+      .flex_1()
+      .h(24)
+      .rounded(5)
+      .items_center()
+      .justify_center()
+      .cursor_pointer()
+      .text_size(11)
+      .when(prefs.stageMotion === mode, (el) => el.bg(t.selected).text_color(t.foreground).font_semibold())
+      .when(prefs.stageMotion !== mode, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_mouse_down("left", stop)
+      .on_click(() => setPrefs({ stageMotion: mode }))
+      .child(label);
+
+  const actRows = acts.map((act) => {
+    const selected = act.id === activeId && prefs.stageMotion !== "off";
+    return h_flex()
+      .id(`wall-stage-act-${act.id}`)
+      .px(8)
+      .py(6)
+      .gap(8)
+      .rounded(6)
+      .items_center()
+      .justify_between()
+      .cursor_pointer()
+      .bg(selected ? withAlpha(t.accent, "1c") : "#00000000")
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", stop)
+      .on_click(() => {
+        if (prefs.stageMotion === "off") setPrefs({ stageMotion: "auto" });
+        setShared(STAGE_SELECT_KEY, { at: Date.now(), id: act.id });
+        dismissPopup(p.overlay);
+      })
+      .child(
+        v_flex()
+          .gap(1)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(selected ? t.accent : t.foreground)
+              .child(act.title),
+          )
+          .child(
+            div()
+              .text_size(10)
+              .text_color(t.dim)
+              .child(`by ${act.author} · ${act.frames.length}f @ ${act.fps}fps`),
+          ),
+      )
+      .when(selected, (el) => el.child(div().text_size(11).font_bold().text_color(t.accent).child("●")));
+  });
+
+  return v_flex()
+    .id("space-wall-stage-popup")
+    .when(Boolean(view?.handle), (el) =>
+      el.track_focus(view.handle).on_key_down((e, keyCx) => {
+        if (e.key === "escape") {
+          keyCx.stop_propagation();
+          dismissPopup(p.overlay);
+        }
+      }),
+    )
+    .w_full()
+    .bg(t.popover)
+    .border(1)
+    .border_color(t.border)
+    .rounded(10)
+    .p(10)
+    .gap(8)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .pb(6)
+        .border_b(1)
+        .border_color(t.border)
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Titlebar Stage"))
+        .child(
+          h_flex()
+            .id("wall-stage-close")
+            .size(22)
+            .rounded(6)
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => dismissPopup(p.overlay))
+            .child(svg("mods/pane/close.svg").size(12)),
+        ),
+    )
+    .child(
+      h_flex()
+        .p(2)
+        .gap(2)
+        .rounded(6)
+        .bg(t.raised)
+        .border(1)
+        .border_color(t.border)
+        .child(motionBtn("wall-stage-play", "Play", "auto"))
+        .child(motionBtn("wall-stage-still", "Still", "still"))
+        .child(motionBtn("wall-stage-off", "Off", "off")),
+    )
+    .child(
+      v_flex()
+        .gap(2)
+        .children(actRows)
+        .when(!actRows.length, (el) =>
+          el.child(div().py(8).text_size(11).text_color(t.dim).child("No stage acts loaded yet.")),
+        ),
+    )
+    .child(
+      div()
+        .pt(4)
+        .border_t(1)
+        .border_color(t.border)
+        .text_size(10)
+        .text_color(t.dim)
+        .child("Silent · pauses when unseen · fed via shared(\"space-wall.stage\")"),
+    );
+}
+
 function renderLoungeListPopup(view, p) {
   const t = theme();
   const dark = isDarkHex(t.background);
@@ -6238,14 +6910,45 @@ export default class SpaceWall extends View {
       this.drag = null;
       return;
     }
-    if (p.bar || p.lounge || p.card) {
-      if (p.card) this.tileDrag = null;
-      cx.timer.every(30000, (cx) => {
-        if (window()?.visible && agents().length) cx.notify();
+    if (p.quotaPopup) {
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      cx.timer.every(5000, (tickCx) => {
+        if (window()?.visible) tickCx.notify();
       });
       return;
     }
-    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu || p.tabList || p.loungeList) return;
+    if (p.stagePopup) {
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
+    if (p.bar || p.lounge || p.card) {
+      if (p.card) this.tileDrag = null;
+      if (p.bar) {
+        this.stageEpoch = Date.now();
+        this._lastStageKey = "";
+        // Silent, visibility-gated titlebar stage animation tick (only redraws on frame change)
+        cx.timer.every(250, (tickCx) => {
+          if (checking() || window()?.visible === false) return;
+          const prefs = getPrefs();
+          if (prefs.stageMotion !== "auto") return;
+          const act = getActiveStageAct();
+          if (!act || !Array.isArray(act.frames) || act.frames.length <= 1) return;
+          const fr = selectStageFrame(act, Date.now() - this.stageEpoch, { reducedMotion: false });
+          const sig = `${act.id}:${Array.isArray(fr) ? fr.join("|") : String(fr)}`;
+          if (sig !== this._lastStageKey) {
+            this._lastStageKey = sig;
+            tickCx.notify();
+          }
+        });
+      }
+      cx.timer.every(30000, (cx) => {
+        if (window()?.visible && (agents().length || shared(QUOTA_KEY))) cx.notify();
+      });
+      return;
+    }
+    if (p.nav || p.picker || p.button || p.emptyTile || p.seamMerge || p.viewMenu || p.tabList || p.loungeList || p.quotaPopup || p.stagePopup) return;
     cx.spawn(async () => {
       attempt(() => toggle("spaces"));
       if (p.overlay) closeOverlay(p.overlay);
@@ -6285,7 +6988,7 @@ export default class SpaceWall extends View {
           }
         }
       }
-      return renderTopBar();
+      return renderTopBar(this);
     }
     if (p.card) return renderCardHeader(this, p);
     if (p.seam) return renderSeamBar(this, p);
@@ -6296,6 +6999,8 @@ export default class SpaceWall extends View {
     if (p.viewMenu) return renderViewPopup(p);
     if (p.tabList) return renderTabListPopup(p);
     if (p.loungeList) return renderLoungeListPopup(this, p);
+    if (p.quotaPopup) return renderQuotaPopup(this, p);
+    if (p.stagePopup) return renderStagePopup(this, p);
     if (p.lounge) return renderCatLounge();
     if (p.picker) return renderSpacePicker(this, p);
     if (p.newTab) return renderNewTabMenu(this, p);

@@ -2564,3 +2564,217 @@ export function treeNavTarget(direction, currentSlotKey, tree) {
   }
   return best;
 }
+
+// ── Background 0px helper mods, Quota dashboard, and Titlebar stage helpers ──
+
+/**
+ * Collect non-wall 0px background helper blocks (e.g. desktop-notifications,
+ * quota-feed, stage-feed) from a Herdr layout tree so Space Wall keeps them
+ * mounted while active.
+ */
+export function extractZeroPxMods(rootNode, excludeModId = "space-wall") {
+  const out = [];
+  const seen = new Set();
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (
+      node.type === "block" &&
+      node.size?.px === 0 &&
+      typeof node.content?.mod === "string" &&
+      node.content.mod &&
+      node.content.mod !== excludeModId
+    ) {
+      const key = `${node.id ?? ""}:${node.content.mod}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({
+          id: node.id || `${node.content.mod}-bg`,
+          type: "block",
+          size: { px: 0 },
+          content: node.content.props
+            ? { mod: node.content.mod, props: { ...node.content.props } }
+            : { mod: node.content.mod },
+        });
+      }
+      return;
+    }
+    for (const child of node.children ?? []) walk(child);
+  }
+  walk(rootNode);
+  return out;
+}
+
+export function formatQuotaCountdown(resetsEpoch, nowMs = Date.now()) {
+  if (resetsEpoch === null || resetsEpoch === undefined || !Number.isFinite(Number(resetsEpoch))) {
+    return "—";
+  }
+  const sec = Math.floor(Number(resetsEpoch) - nowMs / 1000);
+  if (sec <= 0) return "resetting";
+  const days = Math.floor(sec / 86400);
+  const hrs = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hrs > 0) parts.push(`${hrs}h`);
+  if (mins > 0 || !parts.length) parts.push(`${mins}m`);
+  return `in ${parts.slice(0, 2).join(" ")}`;
+}
+
+export function formatQuotaResetLocal(resetsEpoch) {
+  if (resetsEpoch === null || resetsEpoch === undefined || !Number.isFinite(Number(resetsEpoch))) {
+    return "";
+  }
+  const d = new Date(Number(resetsEpoch) * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const h24 = d.getHours();
+  const ap = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 || 12;
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${days[d.getDay()]} ${h12}:${mm} ${ap}`;
+}
+
+export function formatAgeShort(epochSec, nowMs = Date.now()) {
+  if (epochSec === null || epochSec === undefined || !Number.isFinite(Number(epochSec))) return "";
+  const sec = Math.max(0, Math.floor(nowMs / 1000 - Number(epochSec)));
+  if (sec < 45) return "just now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
+}
+
+export function resolveLiveQuotaWindow(win, nowMs = Date.now()) {
+  if (!win || typeof win !== "object") return null;
+  const resetsEpoch =
+    win.resets_epoch !== null && win.resets_epoch !== undefined && Number.isFinite(Number(win.resets_epoch))
+      ? Number(win.resets_epoch)
+      : null;
+  const expired = Boolean(win.expired) || (resetsEpoch !== null && resetsEpoch * 1000 <= nowMs);
+  let remaining =
+    win.remaining_pct !== null && win.remaining_pct !== undefined && Number.isFinite(Number(win.remaining_pct))
+      ? Number(win.remaining_pct)
+      : win.used_pct !== null && win.used_pct !== undefined && Number.isFinite(Number(win.used_pct))
+        ? 100 - Number(win.used_pct)
+        : null;
+  let used =
+    win.used_pct !== null && win.used_pct !== undefined && Number.isFinite(Number(win.used_pct))
+      ? Number(win.used_pct)
+      : remaining !== null
+        ? 100 - remaining
+        : null;
+  if (expired) {
+    remaining = 100;
+    used = 0;
+  }
+  if (remaining !== null) remaining = Math.max(0, Math.min(100, Math.round(remaining * 10) / 10));
+  if (used !== null) used = Math.max(0, Math.min(100, Math.round(used * 10) / 10));
+  const tone =
+    remaining === null ? "stale" : remaining <= 15 ? "crit" : remaining <= 35 ? "warn" : "ok";
+  return {
+    id: String(win.id ?? ""),
+    label: String(win.label ?? win.id ?? "Limit"),
+    remainingPct: remaining,
+    usedPct: used,
+    resetsEpoch,
+    expired,
+    secondary: Boolean(win.secondary),
+    delta1h: Number.isFinite(Number(win.delta_1h)) ? Number(win.delta_1h) : null,
+    tone,
+  };
+}
+
+/**
+ * Summarize `shared("space-wall.quota")` into compact bottom-right pills.
+ * Picks the tightest (lowest remaining %) primary window per provider.
+ */
+export function summarizeQuotaBadges(quotaPayload, nowMs = Date.now()) {
+  const providers = Array.isArray(quotaPayload?.providers) ? quotaPayload.providers : [];
+  const badges = [];
+  for (const prov of providers) {
+    if (!prov || typeof prov !== "object") continue;
+    const rawWins = Array.isArray(prov.windows) ? prov.windows : [];
+    const liveWins = rawWins.map((w) => resolveLiveQuotaWindow(w, nowMs)).filter(Boolean);
+    const primaryWins = liveWins.filter((w) => !w.secondary && w.remainingPct !== null);
+    const pool = primaryWins.length ? primaryWins : liveWins.filter((w) => w.remainingPct !== null);
+    const tightest = pool.length
+      ? pool.reduce((best, cur) => (cur.remainingPct < best.remainingPct ? cur : best), pool[0])
+      : null;
+
+    const short = String(prov.short || prov.id || "?").slice(0, 4).toUpperCase();
+    const label = String(prov.label || short);
+    const accent = typeof prov.accent === "string" && /^#[0-9a-f]{6}$/i.test(prov.accent) ? prov.accent : "#64748b";
+    const tipLines = [`${label}${prov.meta ? ` (${prov.meta})` : ""}`];
+    if (liveWins.length) {
+      for (const w of liveWins) {
+        if (w.secondary && w.remainingPct === 100 && w.resetsEpoch === null) continue;
+        const resetBit = w.resetsEpoch ? ` · resets ${formatQuotaResetLocal(w.resetsEpoch)} (${formatQuotaCountdown(w.resetsEpoch, nowMs)})` : "";
+        tipLines.push(`  ${w.label}: ${Math.round(w.remainingPct ?? 0)}% left (${Math.round(w.usedPct ?? 0)}% used)${resetBit}`);
+      }
+    } else {
+      tipLines.push("  No data yet — click to refresh");
+    }
+
+    badges.push({
+      id: String(prov.id || short.toLowerCase()),
+      short,
+      label,
+      accent,
+      status: String(prov.status || (tightest ? "ok" : "stale")),
+      remainingPct: tightest ? Math.round(tightest.remainingPct) : null,
+      usedPct: tightest ? Math.round(tightest.usedPct) : null,
+      windowId: tightest?.id ?? null,
+      resetsEpoch: tightest?.resetsEpoch ?? null,
+      tone: tightest ? tightest.tone : "stale",
+      windows: liveWins,
+      meta: prov.meta ? String(prov.meta) : null,
+      source: prov.source ? String(prov.source) : "",
+      observedEpoch: Number.isFinite(Number(prov.observed_epoch)) ? Number(prov.observed_epoch) : null,
+      tooltip: tipLines.join("\n"),
+    });
+  }
+  return badges;
+}
+
+/**
+ * Deterministic frame selector for `shared("space-wall.stage")` acts.
+ * Enforces reducedMotion (`still` frame) and calm inter-loop `pause_ms` rests.
+ */
+export function selectStageFrame(act, elapsedMs = 0, { reducedMotion = false } = {}) {
+  if (!act || typeof act !== "object") return null;
+  const frames = Array.isArray(act.frames) && act.frames.length ? act.frames : null;
+  const still = act.still || (frames ? frames[0] : null);
+  if (!still) return null;
+  if (reducedMotion || !frames || frames.length <= 1) return still;
+
+  const fps = Math.max(0.5, Math.min(8, Number(act.fps) || 2));
+  const frameMs = Math.round(1000 / fps);
+  const pauseMs = Math.max(0, Math.min(60000, Number(act.pause_ms) || 0));
+  const activeMs = frames.length * frameMs;
+  const cycleMs = activeMs + pauseMs;
+  if (cycleMs <= 0) return still;
+
+  const t = ((Math.floor(Number(elapsedMs) || 0) % cycleMs) + cycleMs) % cycleMs;
+  if (t >= activeMs) return still;
+  const idx = Math.min(frames.length - 1, Math.floor(t / frameMs));
+  return frames[idx] ?? still;
+}
+
+/**
+ * Merge consecutive identical-color pixels in a row into run-length spans
+ * so GPUI renders pixel-art flipbooks with minimal element overhead.
+ */
+export function compressPixelRuns(row, palette = {}) {
+  const str = String(row ?? "");
+  const runs = [];
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    const color = typeof palette[ch] === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(palette[ch]) ? palette[ch] : null;
+    const prev = runs[runs.length - 1];
+    if (prev && prev.color === color) {
+      prev.len += 1;
+    } else {
+      runs.push({ color, len: 1 });
+    }
+  }
+  return runs;
+}

@@ -43,6 +43,7 @@ REPO_ONLY_FILES = {
     ".github/scripts/verify_repo.py",
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
+    "RELEASE_NOTES.md",
 }
 ALLOWED_LAYOUT_MODS = {"sheet-side", "sheet-tabs", "sheet-pane", "files", "changes", "space-wall"}
 SECRET_PATTERNS = re.compile(

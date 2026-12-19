@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/gorfian/herdr-space-wall/actions/workflows/ci.yml/badge.svg)](https://github.com/gorfian/herdr-space-wall/actions/workflows/ci.yml)
 
-A Mission Control layout for Herdr that turns your window into a resizable grid of live terminals — one tile per space — with attention-aware `+N ▾` tab overflow menus, searchable keyboard Quick Jump, in-tile tab creation and cycling, cross-machine space merging, Focus hero mode, live agent callsigns and **5 switchable Companion Art Packs** (8-bit Pixel Cats, 8-bit Pixel Critters, 8-bit Retro Bots, smooth illustrated Studio vectors, and crisp Minimal geometric emblems — plus per-agent custom local image avatars). Click **Exit** (or press Ctrl+Shift+A) to return to your normal sidebar, tabs and font size with your selected terminal intact.
+A Mission Control layout for Herdr that turns your window into a resizable grid of live terminals — one tile per space — with attention-aware `+N ▾` tab overflow menus, searchable keyboard Quick Jump, in-tile tab creation and cycling, cross-machine space merging, Focus hero mode, live agent callsigns, **5 switchable Companion Art Packs** (8-bit Pixel Cats, 8-bit Pixel Critters, 8-bit Retro Bots, smooth illustrated Studio vectors, and crisp Minimal geometric emblems — plus per-agent custom local image avatars), and two optional pure-UI extension slots: a **Bottom-Right Provider Quota Dashboard** (`shared("space-wall.quota")`) and a silent **Titlebar Cinema Stage** (`shared("space-wall.stage")`) for agent-made pixel flipbooks. Click **Exit** (or press Ctrl+Shift+A) to return to your normal sidebar, tabs and font size with your selected terminal intact.
 
 ![Four demo spaces with live status, mixed companion avatars, attention-aware +3 overflow pill, and bottom Lounge](preview.png)
 
@@ -92,7 +92,41 @@ Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the e
 - **Calmer, never-clipping tile headers & attention-aware `+N ▾` overflow:** Each tile calculates its tab pill budget from its actual pixel width (water-filling spare slots across merged machines and pinning a clickable **`+N ▾`** tab-picker popup with a `+ New tab` footer outside the overflow clip), lighting up `+N ▾` with a live blocked / done / working status dot whenever a hidden tab needs attention. Double-click any tab pill to rename it or right-click for Herdr's native tab menu; running agent pills omit the inline `×` so a stray click never kills a live agent (close agents safely via right-click; bare shell tabs keep 1-click `×`).
 - **Quiet Lounge & searchable Quick Jump:** Borderless agent chips sorted attention-first (`blocked` → `done` → `working` → `idle`) with an inline **All / Attention** toggle and a **`▾`** searchable Quick Jump popover (`↑`/`↓`, `Enter`, `Esc`) filtering across every live agent, tab, and space — also available anywhere via **Space Wall: Quick Jump** (`space-wall.quick_jump`). Click **needs you**, **working**, or **done** — or run **Space Wall: Jump to Next Agent Needing Attention** (`space-wall.next_attention`) — to cycle agents across tiles.
 - **Cross-machine Merge:** Unifies matching space names across peered machines into one tile with clean colored machine dots + labels (no nested boxes). Appears in `View ▾` automatically when space names overlap.
-- Search **Space Wall** in the command palette for **Toggle** (`Ctrl+Shift+A`), **Quick Jump**, **Next / Previous Tab in Focused Tile** (`space-wall.next_tab` / `.prev_tab`), **Jump to Next Agent Needing Attention**, **New Tab in Focused Tile**, **Arrange Tiles**, **Saved Presets & Templates**, **Toggle Light / Dark Theme**, **Cycle Companion Pack**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically (none are bound by default).
+- **Preserves `0 px` background helper mods:** Any `0 px` background mods in your personal layout (notifications, quota collectors, stage feeders) stay mounted and running while Space Wall is active.
+- Search **Space Wall** in the command palette for **Toggle** (`Ctrl+Shift+A`), **Quick Jump**, **Provider Quota Dashboard** (`space-wall.quota`), **Titlebar Stage & Acts** (`space-wall.stage`), **Next / Previous Tab in Focused Tile** (`space-wall.next_tab` / `.prev_tab`), **Jump to Next Agent Needing Attention**, **New Tab in Focused Tile**, **Arrange Tiles**, **Saved Presets & Templates**, **Toggle Light / Dark Theme**, **Cycle Companion Pack**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically (none are bound by default).
+
+## Optional pure-UI extension slots (`shared(...)`)
+
+Space Wall stays 100% pure UI (zero `exec`, zero network). Any companion `0 px` Herdr feeder mod can populate two optional slots — if unused, both stay completely hidden:
+
+### 1. Bottom-Right Provider Quota Dashboard (`space-wall.quota`)
+Write a provider-agnostic snapshot to `setShared("space-wall.quota", payload)` to display a compact color-coded pill pinned bottom-right beside the Lounge dock (with an inline **`↻`** refresh button, Shift-click deep probe, live ticking reset countdowns, `% left / % used` toggle, and full progress-bar popover):
+
+```json
+{
+  "schema_version": 1,
+  "updated_epoch": 1797633300,
+  "providers": [
+    {
+      "id": "gemini",
+      "short": "AGY",
+      "label": "Antigravity / Gemini",
+      "accent": "#4c8df6",
+      "windows": [
+        { "id": "5h", "label": "5-hour", "remaining_pct": 89, "used_pct": 11, "resets_epoch": 1797650000 }
+      ],
+      "meta": "Pro"
+    }
+  ]
+}
+```
+
+Clicking `↻` bumps `shared("space-wall.quota.refresh")` with `{ at, probeClaude }`, and setting `shared("space-wall.quota.busy", { busy: true })` spins the indicator while refreshing.
+
+### 2. Titlebar Cinema Stage (`space-wall.stage`)
+Write `{ schema_version: 1, active: "starfield", acts: [...] }` to `setShared("space-wall.stage", payload)` to run quiet, screen-share-safe pixel-art or ASCII flipbooks in the open center of the 36 px top titlebar (flanked by generous drag handles, auto-hidden below 980 px):
+- **Silent & visibility-gated:** Pure visual GPUI run-length pixel grids (`kind: "pixels"`, `cell_px: 1..4`, optional `"bg": "#0f172a"` backdrop) or monospace ASCII (`kind: "ascii"`). Animation pauses automatically when Herdr isn't visible.
+- **Play / Still / Off:** Click the center stage (or run `space-wall.stage`) to switch acts or toggle reduced-motion `Still` mode (renders each act's calm `still` frame). Selecting an act writes `{ at, id }` to `shared("space-wall.stage.select")`.
 
 ## Drive Space Wall from an agent or CLI
 

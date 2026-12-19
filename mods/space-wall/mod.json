@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "title": "Space Wall",
   "overlay": { "kind": "dialog", "width": 440, "height": 500 },
   "palette": [
@@ -164,6 +164,20 @@
       "group": "Layout",
       "words": "tile all agents grid wall",
       "about": "Tile every live agent across all spaces and peered machines"
+    },
+    {
+      "title": "Space Wall: Provider Quota Dashboard",
+      "command": "space-wall.quota",
+      "group": "Layout",
+      "words": "quota usage limits reset antigravity gemini codex claude fable tokens dashboard space wall",
+      "about": "Open the provider quota dashboard popover (Antigravity, Codex, Claude, Fable)"
+    },
+    {
+      "title": "Space Wall: Titlebar Stage & Acts",
+      "command": "space-wall.stage",
+      "group": "Layout",
+      "words": "stage titlebar movie flipbook animation reduced motion acts space wall",
+      "about": "Choose a Space Wall titlebar stage act or switch Play / Still / Off motion mode"
     }
   ]
 }

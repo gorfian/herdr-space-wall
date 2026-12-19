@@ -13,6 +13,7 @@ import {
   catStateFor,
   clampFontSize,
   columnsFor,
+  compressPixelRuns,
   computeTreeRects,
   contrastTextOn,
   createWallSnapshot,
@@ -24,11 +25,14 @@ import {
   equalizeSplitTree,
   estimateTabPillWidth,
   extractNodeWeights,
+  extractZeroPxMods,
   filterQuickJumpItems,
   findLeafBySlotKey,
   findSpawnedTerminal,
   fitTabBudgetsForWidth,
   formatElapsed,
+  formatAgeShort,
+  formatQuotaCountdown,
   groupItemsByMachine,
   groupSpacesByMachine,
   groupSpacesForWall,
@@ -73,9 +77,11 @@ import {
   resolveSpaceSpecList,
   rowSizes,
   sanitizeAvatarPath,
+  selectStageFrame,
   slotOwnsSpace,
   splitTreeDepth,
   suggestUniqueSpaceName,
+  summarizeQuotaBadges,
   swapRunSiblings,
   switchCardTerminal,
   syncTreeWeights,
@@ -1484,4 +1490,97 @@ test("buildSpaceSlots with fillToTarget auto-fills off-wall spaces first and pad
   assert.equal(grid6[4].empty, true);
   assert.equal(grid6[5].empty, true);
   assert.notEqual(grid6[4].key, grid6[5].key);
+});
+
+test("extractZeroPxMods preserves non-wall 0px background helpers", () => {
+  const tree = {
+    id: "root",
+    type: "row",
+    children: [
+      {
+        id: "sidebar",
+        type: "column",
+        children: [
+          { id: "desktop-notifications", type: "block", size: { px: 0 }, content: { mod: "desktop-notifications" } },
+          { id: "quota-feed", type: "block", size: { px: 0 }, content: { mod: "quota-feed", props: { pollMs: 60000 } } },
+          { id: "space-wall-nav", type: "block", size: { px: 0 }, content: { mod: "space-wall", props: { nav: true } } },
+          { id: "visible-block", type: "block", size: { px: 32 }, content: { mod: "notifyr" } },
+        ],
+      },
+    ],
+  };
+  const mods = extractZeroPxMods(tree, "space-wall");
+  assert.deepEqual(
+    mods.map((m) => m.content.mod),
+    ["desktop-notifications", "quota-feed"],
+  );
+  assert.equal(mods[1].content.props.pollMs, 60000);
+});
+
+test("summarizeQuotaBadges picks tightest primary window and rolls expired windows to 100%", () => {
+  const nowMs = 1797634000 * 1000;
+  const payload = {
+    providers: [
+      {
+        id: "antigravity",
+        short: "AGY",
+        label: "Antigravity / Gemini",
+        accent: "#4c8df6",
+        windows: [
+          { id: "5h", label: "Gemini 5h", remaining_pct: 89, used_pct: 11, resets_epoch: 1797650000 },
+          { id: "7d", label: "Gemini 7d", remaining_pct: 47, used_pct: 53, resets_epoch: 1797720000 },
+          { id: "other", label: "Other", remaining_pct: 10, used_pct: 90, secondary: true },
+        ],
+      },
+      {
+        id: "fable",
+        short: "FBL",
+        label: "Claude Fable",
+        accent: "#a855f7",
+        windows: [
+          { id: "7d", label: "Fable Weekly", remaining_pct: 20, used_pct: 80, resets_epoch: 1797633000 },
+        ],
+      },
+    ],
+  };
+  const badges = summarizeQuotaBadges(payload, nowMs);
+  assert.equal(badges.length, 2);
+  // Antigravity picks 47% (tightest primary, ignoring secondary 10%)
+  assert.equal(badges[0].remainingPct, 47);
+  assert.equal(badges[0].usedPct, 53);
+  assert.equal(badges[0].tone, "ok");
+  // Fable window already expired -> rolls cleanly to 100% left
+  assert.equal(badges[1].remainingPct, 100);
+  assert.equal(badges[1].usedPct, 0);
+  assert.equal(formatQuotaCountdown(1797634000 + 3 * 3600 + 25 * 60, nowMs), "in 3h 25m");
+  assert.equal(formatAgeShort(1797634000 - 125, nowMs), "2m ago");
+});
+
+test("selectStageFrame respects reducedMotion and inter-loop pause_ms", () => {
+  const act = {
+    kind: "pixels",
+    fps: 2,
+    pause_ms: 1000,
+    still: ["S"],
+    frames: [["F0"], ["F1"], ["F2"]],
+  };
+  assert.deepEqual(selectStageFrame(act, 750, { reducedMotion: true }), ["S"]);
+  assert.deepEqual(selectStageFrame(act, 0), ["F0"]);
+  assert.deepEqual(selectStageFrame(act, 550), ["F1"]);
+  assert.deepEqual(selectStageFrame(act, 1050), ["F2"]);
+  // Active span = 3 * 500ms = 1500ms; during [1500, 2500) rests on still
+  assert.deepEqual(selectStageFrame(act, 1800), ["S"]);
+  // Loops cleanly back to F0 at 2500ms
+  assert.deepEqual(selectStageFrame(act, 2550), ["F0"]);
+});
+
+test("compressPixelRuns merges contiguous same-color cells", () => {
+  const runs = compressPixelRuns("..**#..*", { "*": "#fde047", "#": "#7dd3fc", ".": null });
+  assert.deepEqual(runs, [
+    { color: null, len: 2 },
+    { color: "#fde047", len: 2 },
+    { color: "#7dd3fc", len: 1 },
+    { color: null, len: 2 },
+    { color: "#fde047", len: 1 },
+  ]);
 });

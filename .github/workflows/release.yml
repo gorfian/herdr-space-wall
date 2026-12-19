@@ -67,6 +67,11 @@ jobs:
       discussions: write
 
     steps:
+      - name: Checkout tag for release notes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Download verified release bundle
         uses: actions/download-artifact@v4
         with:
@@ -102,11 +107,20 @@ jobs:
             MODE="Re-verified existing GitHub Release ZIP matches CI build"
           else
             echo "Publishing GitHub Release $REF_NAME via --verify-tag..."
+            TITLE="Space Wall $REF_NAME"
+            NOTES_ARGS=(--generate-notes)
+            if [[ -f RELEASE_NOTES.md ]]; then
+              FIRST_LINE=$(head -n 1 RELEASE_NOTES.md)
+              if [[ "$FIRST_LINE" =~ ^#+[[:space:]]+(.+)$ ]]; then
+                TITLE="${BASH_REMATCH[1]}"
+              fi
+              NOTES_ARGS=(--notes-file RELEASE_NOTES.md)
+            fi
             gh release create "$REF_NAME" "$ZIP_FILE" "$SHA_FILE" \
               --repo "$REPO" \
               --verify-tag \
-              --title "Space Wall $REF_NAME" \
-              --generate-notes \
+              --title "$TITLE" \
+              "${NOTES_ARGS[@]}" \
               --discussion-category Announcements
             MODE="Published GitHub Release with deterministic ZIP + SHA-256"
           fi
