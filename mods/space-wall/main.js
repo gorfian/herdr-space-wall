@@ -210,6 +210,7 @@ const COCKPIT_SEARCH_REQ_KEY = "space-wall.search.request";
 const COCKPIT_SEARCH_RES_KEY = "space-wall.search.result";
 const COCKPIT_VIEWER_TARGET_KEY = "space-wall.viewer.target";
 const TILE_VIEWS_KEY = "space-wall.tile_views"; // [{ id, label, mod }] from other mods: extra tabs for tiles
+const PANEL_EXTRA_KEY = "space-wall.panel_extra"; // optional { header?, tabs? } mounted inside #panel only while Space Wall is active
 const VIEW_FOCUS_KEY = "space-wall.view-focus"; // bumped when a tile showing a view gets the focus
 const KNOWN_AGENTS_KEY = "new-menu.agents";
 const MAX_HISTORY = 30;
@@ -760,6 +761,32 @@ function panelWithSash(panel) {
     next.type = "row";
     next.resizable = false;
   }
+  const extra = shared(PANEL_EXTRA_KEY);
+  const panelMain = next.children?.find((c) => c?.id === "panel-main");
+  if (extra && typeof extra === "object" && panelMain && Array.isArray(panelMain.children)) {
+    const hdr = extra.header;
+    if (hdr && typeof hdr.id === "string" && typeof hdr.mod === "string" && !panelMain.children.some((c) => c?.id === hdr.id)) {
+      panelMain.children.unshift({
+        id: hdr.id,
+        type: "block",
+        size: { px: Math.max(20, Math.min(60, Number(hdr.px) || 30)) },
+        resizable: false,
+        content: { mod: hdr.mod, ...(hdr.props && typeof hdr.props === "object" ? { props: hdr.props } : {}) },
+      });
+    }
+    const body = findNode(panelMain, "panel-body");
+    if (body && Array.isArray(body.children) && Array.isArray(extra.tabs)) {
+      for (const tab of extra.tabs) {
+        if (!tab || typeof tab.id !== "string" || typeof tab.mod !== "string") continue;
+        if (body.children.some((c) => c?.id === tab.id)) continue;
+        body.children.push({
+          id: tab.id,
+          type: "block",
+          content: { mod: tab.mod, ...(tab.props && typeof tab.props === "object" ? { props: tab.props } : {}) },
+        });
+      }
+    }
+  }
   if (!findNode(next, PANEL_SASH_ID)) return next;
   next.min = PANEL_MIN_PX;
   next.max = 6000; // the real limit is a share of the window: clampPanelPx
@@ -769,8 +796,25 @@ function panelWithSash(panel) {
 
 // The same panel without the sash. Outside the wall the panel sits deeper in the layout, and Herdr refuses a
 // layout.set nested past 16 levels, so there it keeps its own shape and Herdr's own divider resizes it.
-function panelWithoutSash(panel) {
+function panelWithoutSash(panel, basePanel = null) {
   const main = panel?.children?.find((c) => c?.id === "panel-main");
+  if (basePanel && basePanel !== panel) {
+    const restored = JSON.parse(JSON.stringify(basePanel));
+    if (typeof panel?.hidden === "boolean") restored.hidden = panel.hidden;
+    if (panel?.size) restored.size = panel.size;
+    const liveBody = findNode(panel, "panel-body");
+    const restBody = findNode(restored, "panel-body");
+    if (restBody && Array.isArray(restBody.children)) {
+      const liveActive = liveBody?.active;
+      const validIds = new Set(restBody.children.map((c) => c?.id).filter(Boolean));
+      if (liveActive && validIds.has(liveActive)) restBody.active = liveActive;
+      else if (!restBody.active || !validIds.has(restBody.active)) restBody.active = restBody.children[0]?.id ?? "files";
+    }
+    delete restored.resizable;
+    const winW = (Number(shared(SIZE_KEY)?.width) || 1600) / zoomOf();
+    restored.max = Math.max(480, Math.floor(winW * PANEL_MAX_SHARE));
+    return restored;
+  }
   if (!main) return panel;
   const next = { ...panel, type: "column", children: main.children ?? [] };
   delete next.resizable;
@@ -779,11 +823,11 @@ function panelWithoutSash(panel) {
   return next;
 }
 
-// A layout's children with the panel in its plain shape: `panel` as it is right now, or the one already there.
+// A layout's children with the panel in its plain shape: preserves the resting panel's stock tabs on Exit.
 function withPlainPanel(children, panel = null) {
   return (children ?? []).map((node) => {
     if (!node || typeof node !== "object") return node;
-    if (node.id === "panel") return panelWithoutSash(panel ?? node);
+    if (node.id === "panel") return panel ? panelWithoutSash(panel, panelWithoutSash(node)) : panelWithoutSash(node);
     if (!Array.isArray(node.children) || !findNode(node, "panel")) return node;
     const next = { ...node, children: withPlainPanel(node.children, panel) };
     const own = node.children.find((c) => c?.id === "panel");
@@ -3857,7 +3901,7 @@ function renderCardHeader(view, p) {
   // View tabs get their own pills when the terminal tabs still have room; otherwise one button opens the tab list, which has them too.
   const viewPillsPx = views.reduce((sum, v) => sum + Math.ceil([...v.label].length * 6.6) + 18, 6);
   const freeStripPx = tileWidthPx - leftChromePx - rightChromePx;
-  const showViewPills = views.length > 0 && freeStripPx - viewPillsPx >= 200;
+  const showViewPills = views.length > 0 && freeStripPx - viewPillsPx >= 150;
   const viewsPx = !views.length ? 0 : showViewPills ? viewPillsPx : 28;
   const availableStripPx = Math.max(80, Math.floor(freeStripPx - viewsPx));
 
@@ -4235,7 +4279,7 @@ function renderCardHeader(view, p) {
           .when(Boolean(pinnedOverflowBtn), (el) => el.child(pinnedOverflowBtn))
           .child(newTabBtn)
           .when(views.length > 0, (el) =>
-            showViewPills ? el.child(h_flex().flex_none().gap(2).items_center().opacity(awake || p.view ? 1 : 0).children(views.map(viewPill))) : el.child(viewsBtn()),
+            showViewPills ? el.child(h_flex().flex_none().gap(2).items_center().children(views.map(viewPill))) : el.child(viewsBtn()),
           )
           // Right window-management actions (decluttered: seams own split/swap/merge/resize!)
           .child(

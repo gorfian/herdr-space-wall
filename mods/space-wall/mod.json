@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.13.0",
+  "version": "1.13.1",
   "title": "Space Wall",
   "overlay": {
     "kind": "dialog",
