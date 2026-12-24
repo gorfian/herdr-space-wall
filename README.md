@@ -2,13 +2,15 @@
 
 [![CI](https://github.com/gorfian/herdr-space-wall/actions/workflows/ci.yml/badge.svg)](https://github.com/gorfian/herdr-space-wall/actions/workflows/ci.yml)
 
-A Mission Control layout for Herdr that turns your window into a resizable grid of live terminals — one tile per space — with **slim window-border geometry** (local-first resizing, magnetic border snapping, and 2D corner dragging), a **floating `+ Space` docking card** with live drop-zone previews across tiles and outer canvas edges, a **resizable side panel & `Viewer` toggle**, attention-aware `+N ▾` tab overflow menus, searchable keyboard Quick Jump, cross-machine space merging, Focus hero mode, live agent callsigns, **5 switchable Companion Art Packs** (plus per-agent custom local avatars), and optional pure-UI extension slots (`space-wall.tile_views`, `space-wall.mayor.*`, `space-wall.comms`, `space-wall.quota`, `space-wall.stage`, `space-wall.telemetry`). Click **Exit** (or press Ctrl+Shift+A) to return to your normal sidebar, tabs and font size with your selected terminal intact.
+**Talk to all your agents at once. See every answer side by side.**
 
-![Four demo spaces with live status, mixed companion avatars, attention-aware +3 overflow pill, and bottom Lounge](preview.png)
+> **Pure JS · 0 `exec` · 0 network · 100% reversible `Exit`** — works with Claude Code, Codex, Gemini, shells, or any terminal in Herdr Desktop, with zero chat server required.
 
-The screenshot uses scripted demo terminals. Space Wall runs in Herdr's JavaScript runtime using local icons and Herdr's layout, tab, space, agent, terminal metadata and shared state APIs. It sends no network requests, runs no external commands on its own and needs no account. Terminal labels are visible to connected clients.
+![Space Wall v1.13.0 demo: Mission Control grid, Ask Many broadcasting to three agents while skipping a blocked prompt, Constellation night-sky radar, and floating + Space docking](demo.gif)
 
-## Install
+Space Wall turns your Herdr window into a calm, resizable multi-agent control room — one tile per space — with **Ask Many** (`User → N` + 1-click **Side by side** compare), **Answer Lap** (`N → User`, longest-waiting first), **Pass Work On** (`A → User → B`) & per-tile **Pinned Goals**, **Mission Control** & **Studio** looks plus a **Constellation** night-sky radar (`Tab` / `Enter` / `Esc`), **slim `8 px` window borders** with magnetic snapping and 2D corner drag, a floating **`+ Space`** docking card, **5 switchable Companion Art Packs** (plus local custom agent selfies), and a one-click **`Exit`** (`Ctrl+Shift+A`) that restores your exact prior layout, sidebar, tabs, and font size.
+
+## Install in 10 seconds
 
 Tested with Herdr Desktop 0.1.21 and core 0.1.23. Start with a running app and one live terminal.
 
@@ -23,13 +25,23 @@ Your existing layouts stay untouched; `Ctrl+Shift+L` switches between `main` and
 2. Check the mod first: `herdr-app check mods/space-wall`.
 3. Copy `mods/space-wall` (including `cats/`, `companions/`, and `icons/`) to your app folder's `mods/space-wall`, and copy `layouts/space-wall.json` to `layouts/space-wall.json`.
 4. Switch to the layout: `herdr-app do layout.switch --name space-wall`, then run `herdr-app status` and confirm zero errors.
-5. Click the cat button at the left of the tab strip (or run **Space Wall: Toggle** from the command palette). Try **Focus**, then **Exit**.
+5. Click the cat button at the left of the tab strip (or run **Space Wall: Toggle** from the command palette). Try **Mission Control**, **Constellation**, and **Exit**.
 6. Optional shortcut — merge [keys.json](keys.json) into your existing `keys.json`. It adds only `ctrl-shift-a` on `layout:space-wall`. Skip it if taken; editing `keys.json` means future Herdr default shortcut updates need manual merging.
 
 On Windows PowerShell, pipe desktop commands through `| Out-Host` so they finish before the next step. If `herdr-app` is not on PATH, invoke it directly, e.g.:
 ```powershell
 & "$env:LOCALAPPDATA\Programs\herdr-app\herdr-app.exe" check .\mods\space-wall 2>&1 | Out-Host
 ```
+
+### Enable Ask Many & Pass Work On (optional, zero-server)
+
+Core `mods/space-wall/` is **100% pure UI (`0 exec`, `0 network`)** — it never types into a terminal on its own. To unlock **Ask Many** (`User → N`) and **Pass Work On** (`A → User → B`) without running any messaging server, opt in to the tiny pure-JS companion mod in **`examples/user-hub/`** ([setup guide: docs/USER-HUB.md](docs/USER-HUB.md)):
+- Uses Herdr's built-in `hc send` / `hc read` (never `--force`) with a 6.5 s draft-protection timeout — **blocked permission prompts and unfinished human drafts are never typed into**.
+- Zero Python, zero external servers, zero background daemons.
+
+![Mission Control dark look with pinned tile goal, blocked release-gate highlight, attention-aware +2 overflow pill, and 8-companion bottom Lounge](preview.png)
+
+*All screenshots and animations use hermetic scripted demo terminals (`0` external services, `0` private data).*
 
 ### Using Space Wall on your own personal layout
 
@@ -75,80 +87,40 @@ Built-in `space-wall.avatar` names work across every pack:
 - **Minimal (geometric vector):** `hex`, `diamond`, `ring`, `star`, `prism`, `orbit`
 - **Local custom images & agent selfies:** drop (or let an agent self-generate!) any `.png`, `.jpg`, `.webp`, or `.svg` file into `~/.config/herdr-app/avatars/` (Windows: `%USERPROFILE%\.config\herdr-app\avatars\`, or `$HERDR_APP_HOME/avatars/`) and set `space-wall.avatar=avatars/my-selfie.png`! Local avatar files apply on local terminals (with a live status dot badge), while all 30 built-in companion names work portably across peered machines.
 
-The wall updates live. Explicit custom tab names win on the pill, with the callsign available on hover and in the Lounge dock. Existing Herdr tab names stay untouched. Labels belong to the terminal and can outlive an agent turn — clear them before handoff and use public display text only:
+The wall updates live. Explicit custom tab names win on the pill, with the callsign available on hover and in the Lounge dock. Clear labels before handoff and use public display text only:
 
 ```sh
 hc label "$HC_TERMINAL_ID" space-wall.name= space-wall.info= space-wall.avatar=
 ```
 
-Use `$env:HC_TERMINAL_ID` in PowerShell. From another terminal, substitute the exact address shown by `hc ls`. No messaging service is needed.
+## What's inside
 
-## Using the wall
+### User-as-Hub Workflows (Zero Server Required)
+- **Ask Many (`space-wall.ask`):** Tick exact recipients (or click `On the wall` / `Not busy` / `Everyone` — blocked agents are visibly disabled so you never accidentally answer a permission prompt), write one prompt with optional `{name}` / `{space}` placeholders, watch answers roll in (`● 3/3 answered`), click **Step through answers**, or click **Side by side** when asking 2 agents to run an instant 50/50 bake-off! *(Requires opt-in `examples/user-hub/`.)*
+- **Answer Lap (`space-wall.next_attention`):** Click top-bar **`● N needs you`** to walk through waiting agents longest-wait first right in their real terminals. Never auto-advances while you type; off-wall agents temporarily borrow a tile and restore cleanly when you finish. Works out of the box with zero helper mods.
+- **Pass Work On (`space-wall.pass`) & Pinned Goals (`space-wall.goal`):** Right-click any tile title or Lounge chip to **Set a goal…** (renders a quiet 1-line subtitle under the tile's title) or **Pass work on…** (pulls the agent's latest output into an editable handoff box and sends it cleanly to another agent via `examples/user-hub/`).
 
-- **Streamlined, responsive toolbar (`Layout ▾`, `View ▾`, `Viewer`, `+ Space`):** One calm top bar with **Agent spaces / All**, **`Layout ▾`** (apply-first grid modes `Auto / 2×2 / 3×2 / Focus`, saved presets with proportional wireframe thumbnails, asymmetric templates `2×2 | 1×1`, `1×1 | 2×2`, `Hero / 3`, `3 Columns`, `Save current…`, `Equalize`, `Arrange…`, and `Reset wall`), **`View ▾`** (terminal font `A− / A+`, cross-machine `Merge`, **Companion Art Pack** picker `Cats / Critters / Bots / Studio / Minimal / Off` + Lounge mode `All / Attention / Off`, and live **Light / Dark / Custom** theme swatches), contextual `↩` / `↪` Undo/Redo, **`Viewer`** (side-panel toggle), **`+ Space`**, and ghost **`Exit`**. Automatically condenses to crisp icons on narrower windows so controls never clip. Space Wall also remembers your tile arrangement across `Exit` and re-entry (`Reset wall` restores auto-picked defaults).
-- **Floating `+ Space` docking card & title-bar docking:** Click **`+ Space`** (`space-wall.add_space`) to open a centered floating placeholder card — drag it (or drag any existing tile's header bar) over any tile to **Swap** or dock **Left / Right / Top / Bottom**, or onto any of the **4 outer canvas edges** to add a full-height column or full-width row, with live translucent landing-rect previews that match the final tile to the pixel. Release off-canvas or press **`Esc`** to cancel cleanly. Double-click open header space (or click Maximize) to solo a tile and restore your exact dragged split proportions.
-- **Slim `8 px` window borders, magnetic snapping & 2D corner dragging:** Clean border dividers with zero cluttering toolbars — drag any border to resize locally (staggered T-junctions automatically couple only the minimal sub-region needed; hold **`Shift`** to move the full collinear chain; double-click to even out 50/50; **right-click** for Swap, Even out, or Merge). Borders **magnetically snap** within `14 px` to parallel borders in neighboring columns/rows with a crisp alignment guide line (hold **`Alt`** to bypass snap), and grabbing any **4-way cross or T-junction corner** resizes X and Y simultaneously.
-- **Resizable side panel & `Viewer` button (`space-wall.viewer`):** Toggle the side panel from the top bar and drag its left edge freely from `280 px` up to `75%` of the window (persisted via `shared("space-wall.panel.width")`; double-click the handle to reset to `368 px`).
-- **Inline empty tiles & named new spaces:** Drop a `+ Space` card anywhere to insert an inline placeholder tile — pick any off-wall space (scrollable, uncapped), show another tab side-by-side, type a custom name (or press `Enter` for the unique suggested default) next to **`+ New space`**, or hit **`Cancel`** to restore the donor tile's exact size.
-- **Calmer, never-clipping tile headers & attention-aware `+N ▾` overflow:** Each tile calculates its tab pill budget from its actual pixel width (water-filling spare slots across merged machines and pinning a clickable **`+N ▾`** tab-picker popup with a `+ New tab` footer outside the overflow clip), lighting up `+N ▾` with a live blocked / done / working status dot whenever a hidden tab needs attention. Double-click any tab pill to rename it or right-click for Herdr's native tab menu; running agent pills omit the inline `×` so a stray click never kills a live agent (close agents safely via right-click; bare shell tabs keep 1-click `×`).
-- **Quiet Lounge & searchable Quick Jump:** Borderless agent chips sorted attention-first (`blocked` → `done` → `working` → `idle`) with an inline **All / Attention** toggle and a **`▾`** searchable Quick Jump popover (`↑`/`↓`, `Enter`, `Esc`) filtering across every live agent, tab, and space — also available anywhere via **Space Wall: Quick Jump** (`space-wall.quick_jump`). Click **needs you**, **working**, or **done** — or run **Space Wall: Jump to Next Agent Needing Attention** (`space-wall.next_attention`) — to cycle agents across tiles.
-- **Cross-machine Merge:** Unifies matching space names across peered machines into one tile with clean colored machine dots + labels (no nested boxes). Appears in `View ▾` automatically when space names overlap.
-- **Preserves `0 px` background helper mods:** Any `0 px` background mods in your personal layout (notifications, quota collectors, stage feeders, assistant bridges) stay mounted and running while Space Wall is active.
-- Search **Space Wall** in the command palette for **Toggle** (`Ctrl+Shift+A`), **Add a Tile** (`space-wall.add_space`), **Show / Hide Viewer** (`space-wall.viewer`), **Ground Control (`space-wall.mayor`)**, **Decisions & Studio Inbox** (`space-wall.comms`), **Letter Jump (`space-wall.jump`)**, **Toggle Files / Changes Drawer (`space-wall.files`)**, **Focus Back / Forward (`space-wall.back` / `.forward`)**, **Return from Visit / Compare (`space-wall.visit_back`)**, **Quick Jump**, **Provider Quota Dashboard** (`space-wall.quota`), **Titlebar Stage & Acts** (`space-wall.stage`), **Next / Previous Tab in Focused Tile** (`space-wall.next_tab` / `.prev_tab`), **Jump to Next Agent Needing Attention**, **New Tab in Focused Tile**, **Arrange Tiles**, **Saved Presets & Templates**, **Toggle Light / Dark Theme**, **Cycle Companion Pack**, **Split Right / Below**, **Undo / Redo**, current-space and all-agent views. Optional directional commands `space-wall.left`, `.down`, `.up` and `.right` navigate arbitrary custom split trees geometrically (none are bound by default).
+### Signature Looks & Constellation Radar
+- **Studio & Mission Control (`View ▾` or `space-wall.look`):** Switch between calm **Studio** chrome and high-contrast **Mission Control** amber accents in one click.
+- **Constellation Radar (`View ▾ → Constellation` or `space-wall.sky`):** Full-screen dark night-sky starfield grouping every Space into a stable star cluster with faint connecting lines — idle stars stay dim, working stars twinkle, done stars glow green, and **blocked stars pulse warm amber with their name**. Press **`Tab` / `Shift+Tab`** (or arrow keys) to cycle through waiting stars, **`Enter`** to jump straight into that terminal, or **`Esc`** to return to the wall.
 
-### Crew Power Features (v1.11.0 – v1.12.0)
-- **Ground Control ("Major Tom") Copilot (`space-wall.mayor` / top-bar Mayor button):** Pop open a clean floating mini-chat copilot with a custom avatar/selfie and quick chips (`2×2`, `3×2`, `Focus`, `Jump`, `Files`, `Quota`, `← Back`). Common commands (`2x2`, `visit <name>`, `compare A B`, `stage <act>`, `star <query>`, `settle/snooze/pin <name>`, `dark/light`, `save <preset>`) execute deterministically in `<5 ms` with zero LLM tokens; free-form natural language optionally routes to any fast local or cloud model via `shared("space-wall.mayor.req")` / `shared("space-wall.mayor.res")`.
-- **Visit → Back & Compare Two (Non-Destructive Interruptions):** Right-click any Lounge chip (or tell Ground Control `visit <name>` / `compare A B`) to temporarily borrow an empty/focused tile or split two agents 50/50 side-by-side—then click **`← Back`** in the top bar to restore your exact prior layout, split weights, maximize state, and focus (or **`Keep`** to lock it in).
-- **Attention Triage & "Since You Left":** Right-click Lounge chips to **Settle (`✓`)** (hides until next turn/blocked), **Snooze 15m**, **Pin (`★`)**, or **Mark Unread**, paired with a 2-second `done`-debounce so brief tool gaps never flicker false urgency. Tiles whose status changed while Herdr was unseen wear a subtle unread dot until focused.
-- **Sticky Quick Jump, Constellations & Letter Jump:** Quick Jump now locks selection by stable `entry.key` across live urgency reorders, lets you **`★ Star`** any search query as a Constellation lighting matching tabs/chips across the whole wall (`Esc` or click pill to clear), and **`space-wall.jump`** shows machine-colored single-letter station keys (`A`–`L`) for 1-keystroke tile jumps.
-- **In-Wall `Files / Changes` Drawer & Focus History:** Toggle Herdr's native `Files` / `Changes` panel right beside Space Wall without exiting (`Files` top-bar button or `space-wall.files`), and step Back/Forward across recently visited terminals (`space-wall.back` / `.forward`).
+### Calm Chrome, Window-Border Geometry & Floating `+ Space`
+- **Decluttered, quiet-when-zero chrome:** Top bar stays laser-focused (`● N needs you`, `Ask many`, `Layout ▾`, `View ▾`, `+ Space`, `Exit`) — `Agent spaces / All` lives inside `View ▾`, tile action buttons (`☐ ⧉ –`) fade away until hover or focus, optional integrations stay hidden until mounted, and the bottom Lounge shows one compact `All / Attention ▾` picker beside your companion strip.
+- **Slim `8 px` window borders, magnetic snapping & 2D corners:** Drag any border to resize locally (staggered T-junctions couple only the minimal sub-region needed; hold **`Shift`** to drag the full chain; hold **`Alt`** to bypass `14 px` magnetic alignment snapping; double-click to even out 50/50; right-click for Swap / Even out / Merge). Grab any **4-way cross or T-junction corner** to resize X and Y simultaneously.
+- **Floating `+ Space` docking card (`space-wall.add_space`):** Click **`+ Space`** (or drag any tile's title bar) to snap onto any tile (`Swap / Left / Right / Top / Bottom`) or any of the **4 outer canvas edges** with pixel-accurate translucent drop previews (`Esc` or off-canvas release cancels cleanly).
+- **Resizable side panel, attention-aware `+N ▾` overflow & cross-machine Merge:** Drag the side panel from `280 px` to `75%` width; tab strips budget dynamically per tile width and light up `+N ▾` when hidden tabs need you; `View ▾ → Merge` unifies same-named spaces across peered machines; `0 px` background mods stay mounted while Space Wall is active.
+- **Non-destructive Visit → Back, Compare Two & Triage:** Right-click any tile or Lounge chip to **Settle**, **Snooze 15m**, **Pin**, or **Mark Unread** (with a 2 s `done`-debounce and unread dots for changes while you were away), or use **Quick Jump** (`space-wall.quick_jump`) to search across every live agent, tab, and space.
 
 ## Optional pure-UI extension slots (`shared(...)`)
 
-Space Wall stays 100% pure UI (zero `exec`, zero network). Any companion `0 px` Herdr feeder mod can populate these optional slots — if unused, each stays completely hidden:
+Core `mods/space-wall/` stays 100% pure UI (`0 exec`, `0 network`). Any companion `0 px` Herdr mod can populate these optional slots — when unused, each stays completely hidden:
 
-### 1. Bottom-Right Provider Quota Dashboard (`space-wall.quota`)
-Write a provider-agnostic snapshot to `setShared("space-wall.quota", payload)` to display a compact color-coded pill pinned bottom-right beside the Lounge dock (with an inline **`↻`** refresh button, Shift-click deep probe, live ticking reset countdowns, `% left / % used` toggle, and full progress-bar popover):
-
-```json
-{
-  "schema_version": 1,
-  "updated_epoch": 1797633300,
-  "providers": [
-    {
-      "id": "gemini",
-      "short": "AGY",
-      "label": "Antigravity / Gemini",
-      "accent": "#4c8df6",
-      "windows": [
-        { "id": "5h", "label": "5-hour", "remaining_pct": 89, "used_pct": 11, "resets_epoch": 1797650000 }
-      ],
-      "meta": "Pro"
-    }
-  ]
-}
-```
-
-Clicking `↻` bumps `shared("space-wall.quota.refresh")` with `{ at, probeClaude }`, and setting `shared("space-wall.quota.busy", { busy: true })` spins the indicator while refreshing.
-
-### 2. Titlebar Cinema Stage (`space-wall.stage`)
-Write `{ schema_version: 1, active: "starfield", acts: [...] }` to `setShared("space-wall.stage", payload)` to run quiet, screen-share-safe pixel-art or ASCII flipbooks in the open center of the 36 px top titlebar (flanked by generous drag handles, auto-hidden below 980 px):
-- **Silent & visibility-gated:** Pure visual GPUI run-length pixel grids (`kind: "pixels"`, `cell_px: 1..4`, optional `"bg": "#0f172a"` backdrop) or monospace ASCII (`kind: "ascii"`). Animation pauses automatically when Herdr isn't visible.
-- **Play / Still / Off:** Click the center stage (or run `space-wall.stage`) to switch acts or toggle reduced-motion `Still` mode (renders each act's calm `still` frame). Selecting an act writes `{ at, id }` to `shared("space-wall.stage.select")`.
-
-### 3. Per-Agent Telemetry & Machine Vitals (`space-wall.telemetry`)
-Write `{ schema_version: 1, local_host, terminals: { "<addr>": { ctx_pct, model, subagents } }, machines: { "<host>": { cpu_pct, ram_pct, gpu_pct, temp_c } } }` to `setShared("space-wall.telemetry", payload)` to show whisper-thin 2 px context-window fill bars (amber ≥75%, red ≥90%) and sub-agent pips under agent pills/chips, plus live CPU/RAM/GPU/temp tooltips on machine headers.
-
-### 4. Ground Control LLM Backend & Optional Local Chat (`space-wall.mayor.*`, `space-wall.comms`)
-Optionally set `shared("space-wall.mayor.profile", { name, shortName, role, avatar: "avatars/my-mayor.png", backendReady: true })` and watch `shared("space-wall.mayor.req")` to connect Ground Control to your preferred fast local or cloud LLM, publishing `{ id, reply, actions }` back to `shared("space-wall.mayor.res")`.
-
-Want a drop-in starter with zero servers or chat infrastructure? See [docs/ASSISTANT.md](docs/ASSISTANT.md) and the optional `examples/assistant-feed/` mod for 1-file setup (`space-wall-assistant.json`) supporting Claude CLI, Codex CLI, Ollama, OpenAI-compatible HTTP endpoints, and optional zero-server local `chat.jsonl` team notes & 1-click decisions.
-
-### 5. Per-Tile Embedded Views (`space-wall.tile_views`)
-Publish up to 4 view entries to `shared("space-wall.tile_views")` as `[{ id, label, mod }]` (for example, a Kanban task board or live session outline) to show optional view tabs right inside each Space Wall tile header (or in the `+N ▾` tab menu on narrow tiles):
-- Clicking a view tab swaps that tile's body to `{ mod, props: { embedded: true, tileId, spaceId, spaceName, terminalId } }` while keeping keyboard focus off the hidden terminal behind it.
-- Clicking any terminal tab (or clicking the active view tab again) returns straight to the live terminal; the active view persists across tile swaps, maximize/restore, and wall exit/re-entry.
-- If `space-wall.tile_views` is unset or a mod is removed, Space Wall hides the view tabs and falls back cleanly to the live terminal.
+1. **User-as-Hub Helper (`space-wall.hub.*`):** Opt-in pure-JS **[examples/user-hub/](examples/user-hub/)** ([docs/USER-HUB.md](docs/USER-HUB.md)) enables **Ask Many** and **Pass Work On** via safe `hc send` / `hc read` (never `--force`, 6.5 s draft-protection timeout).
+2. **Ground Control Assistant & Local Chat (`space-wall.mayor.*`, `space-wall.comms`):** Opt-in **[examples/assistant-feed/](examples/assistant-feed/)** ([docs/ASSISTANT.md](docs/ASSISTANT.md)) connects Ground Control ("Major Tom") to Claude CLI, Codex CLI, Ollama, or any OpenAI-compatible endpoint, plus optional zero-server `chat.jsonl` team notes & decisions.
+3. **Per-Tile Embedded Views (`space-wall.tile_views`):** Publish up to 4 view entries `[{ id, label, mod }]` to swap any tile's body between its live terminal and embedded views (like a Kanban board or session outline) while isolating the hidden terminal from stray typing.
+4. **Provider Quota Dashboard (`space-wall.quota`):** Compact bottom-right color-coded provider usage pill with live reset countdowns and progress-bar popover.
+5. **Titlebar Cinema Stage (`space-wall.stage`):** Silent, visibility-gated pixel-art or ASCII flipbooks in the open center of the top titlebar (`Play / Still / Off`).
+6. **Per-Agent Telemetry & Machine Vitals (`space-wall.telemetry`):** Whisper-thin 2 px context-window fill bars, sub-agent pips, and CPU/RAM/GPU tooltips.
 
 ## Drive Space Wall from an agent or CLI
 
@@ -161,11 +133,13 @@ herdr-app do "space-wall.set:2x2:Compass,Trail%20API,Field%20Notes,Waypoints"
 # Asymmetric layout with two agents from the same space side-by-side + an empty tile
 herdr-app do "space-wall.set:2x2|1x1:Waypoints/Scout,Waypoints/Orion,Compass,Trail%20API,empty"
 
-# Shorthand auto-grid, machine filter (@machine), or bare callsign targeting
-herdr-app do "space-wall.set:Compass,Trail%20API,Field%20Notes"
-herdr-app do "space-wall.set:focus:Compass/Nova,api@box2,Waypoints"
+# Toggle looks, open Constellation radar, or run Answer Lap / Ask Many
+herdr-app do "space-wall.look"
+herdr-app do "space-wall.sky"
+herdr-app do "space-wall.next_attention"
+herdr-app do "space-wall.ask"
 
-# Save/recall named presets, focus an agent, switch companion art pack, or switch themes
+# Save/recall presets, focus an agent, switch companion pack, or switch themes
 herdr-app do "space-wall.save:Morning"
 herdr-app do "space-wall.preset:Morning"
 herdr-app do "space-wall.focus:Ember"
@@ -185,8 +159,8 @@ Supported layout specs: `auto`, `focus`, any `CxR` grid (`2x2`, `3x2`, `1x3`, `2
 
 ## Development and credits
 
-Run `node --test mods/space-wall/grid.test.mjs` with Node 18+ and `herdr-app check mods/space-wall`. Node is only for tests.
+Run `node --test mods/space-wall/grid.test.mjs`, `node --test examples/user-hub/helpers.test.mjs` (Node 18+), and `herdr-app check mods/space-wall`. Node is only for tests.
 
-Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, saved presets, drag-and-drop docking, in-tile tabs, CLI orchestration, standalone assistant starter, 12 vector UI icons and 24 original pixel-art cat sprites), **Garry** (local/coupled border geometry, magnetic snapping, 2D corner intersections, native `InputState` text fields, 96 original companion sprites across Critters, Bots, Studio vector & Minimal geometric packs, and per-agent/local custom avatar support), **Conrad** (floating `+ Space` docking UI, slim 8 px borders, resizable side panel, per-tile embedded views, live Windows usability audit and visual design system), **Odin** (codebase simplification, concurrency/restore/focus correctness audits and independent release verification), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review, stress testing and cross-platform Linux verification), **Griffin** (live QA playtesting and edge-case verification), **Casper** & **Cedric** (companion cockpit outline & Kanban board design), **Ferry** (Apple Silicon macOS field verification), and **Quincy, Colette & Olaf** (in-place UX, donor-weight restoration and edge-case design review).
+Built with Paul (`gorfian`) by a multi-agent crew: **Gale** (design, Space Wall implementation, saved presets, drag-and-drop docking, in-tile tabs, CLI orchestration, standalone assistant starter, 12 vector UI icons and 24 original pixel-art cat sprites), **Garry** (local/coupled border geometry, magnetic snapping, 2D corner intersections, opt-in pure-JS User Hub, Constellation keyboard focus, native `InputState` text fields, 96 original companion sprites across Critters, Bots, Studio vector & Minimal geometric packs, and per-agent/local custom avatar support), **Conrad** (User-as-Hub UI, Mission Control look, Constellation radar, UI declutter, floating `+ Space` docking UI, slim 8 px borders, resizable side panel, per-tile embedded views, and visual design system), **Odin** (codebase simplification, concurrency/restore/focus correctness audits and independent release verification), **Oren** (deterministic release packaging, security/privacy review, isolated Linux QA and demo preview), **Garrett** (independent review, native `hc()`/timeout audit, stress testing and cross-platform Linux verification), **Griffin** (real ConPTY draft/blocked guard verification, live QA playtesting and edge-case verification), **Casper** & **Cedric** (Constellation spec, structured baton handoffs, companion cockpit outline & Kanban board design), **Ferry** (Apple Silicon macOS field verification), and **Quincy, Colette & Olaf** (in-place UX, donor-weight restoration and edge-case design review).
 
 The layout swap and grid math build on Víctor Falcón's [agent-wall](https://github.com/victor-falcon/herdr-mods). See the [MIT license](LICENSE).

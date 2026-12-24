@@ -44,13 +44,20 @@ ROOT_FILES = {
     "keys.json",
     "LICENSE",
     "preview.png",
+    "demo.gif",
     "layouts/space-wall.json",
     "docs/ASSISTANT.md",
+    "docs/USER-HUB.md",
     "examples/assistant-feed/mod.json",
     "examples/assistant-feed/main.js",
     "examples/assistant-feed/assistant_bridge.py",
     "examples/assistant-feed/test_assistant_bridge.py",
     "examples/assistant-feed/space-wall-assistant.example.json",
+    "examples/user-hub/mod.json",
+    "examples/user-hub/main.js",
+    "examples/user-hub/helpers.js",
+    "examples/user-hub/helpers.test.mjs",
+    "examples/user-hub/package.json",
 }
 REPO_ONLY_FILES = {
     ".github/scripts/verify_repo.py",
@@ -123,6 +130,9 @@ def verify(root: Path = ROOT, check_tag: str | None = None) -> tuple[str, dict[s
         if name == "preview.png":
             if not data.startswith(b"\x89PNG\r\n\x1a\n"):
                 raise ValueError("preview.png missing PNG signature")
+        elif name == "demo.gif":
+            if not (data.startswith(b"GIF89a") or data.startswith(b"GIF87a")):
+                raise ValueError("demo.gif missing GIF signature")
         else:
             content = data.decode("utf-8")
             if content.startswith("\ufeff"):

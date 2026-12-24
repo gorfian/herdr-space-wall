@@ -37,8 +37,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Space Wall unit tests
-        run: node --test mods/space-wall/grid.test.mjs
+      - name: Run Space Wall & User Hub unit tests
+        run: |
+          node --test mods/space-wall/grid.test.mjs
+          node --test examples/user-hub/helpers.test.mjs
 
       - name: Verify manifests, SVGs, layout boundary, and deterministic ZIP
         run: python .github/scripts/verify_repo.py --build-zip dist

@@ -1,6 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  agentNames,
+  askProgress,
+  attentionQueue,
+  batonText,
+  goalOf,
+  hubOffers,
+  lapLeft,
+  layoutConstellation,
+  planAsk,
+  setGoalIn,
+  stepLap,
+  outlineOf,
   normalizeTileViews,
   setSlotView,
   slotViewOf,
@@ -8,7 +20,6 @@ import {
   MAX_SPLIT_DEPTH,
   WALL_TEMPLATES,
   applySpaceSwap,
-  assignJumpHints,
   breedForColor,
   buildCompareState,
   buildSpaceSlots,
@@ -60,6 +71,7 @@ import {
   isPendingSpawnLive,
   labelTab,
   listTreeLeaves,
+  slotKeyOf,
   machineColorHex,
   machineLabel,
   makeEmptySlot,
@@ -1707,6 +1719,10 @@ test("evaluateAgentTriage handles 2s done-debounce, settle auto-wake, snooze, pi
   assert.equal(woke.needsAttention, true);
 
   // Blocked breaks through snooze
+  // Herdr reports no turn count: a later finish shows only in `since`
+  assert.equal(evaluateAgentTriage({ status: "done", since: 50 }, { settled: true, settledTurn: 0, settledSince: 50 }, now).needsAttention, false);
+  assert.equal(evaluateAgentTriage({ status: "done", since: 90 }, { settled: true, settledTurn: 0, settledSince: 50 }, now).needsAttention, true);
+
   const blk = evaluateAgentTriage({ status: "blocked", turn: 5 }, { snoozeUntil: now + 60000 }, now);
   assert.equal(blk.snoozed, false);
   assert.equal(blk.needsAttention, true);
@@ -1734,9 +1750,6 @@ test("computeSinceYouLeft, telemetry helpers, jump hints, and Mayor command pars
   const mv = resolveMachineVitals(tele, "local");
   assert.equal(mv.gpuPct, 77);
   assert.match(mv.summary, /GPU 77% 68°C/);
-
-  const hints = assignJumpHints([{ key: "s1", spaceId: "s1", name: "ops", terminal: "t1" }], [{ id: "s1", name: "ops", machine: null }]);
-  assert.equal(hints[0].key, "A");
 
   assert.equal(parseMayorCommand("2x2").handled, true);
   assert.equal(parseMayorCommand("2x2").actions[0].cmd, "set:2x2:");
@@ -2321,4 +2334,152 @@ test("Tile views: bad entries never reach the layout, and a view survives upkeep
   assert.equal(slotViewOf(on[idx], []), null);
   assert.equal(setSlotView([{ key: "empty:1", empty: true }], 0, "board")[0].view, undefined);
   assert.equal(setSlotView(on, idx, "board"), on);
+});
+
+test("Answer Lap: longest wait first, no repeats, newcomers join, and it ends", () => {
+  const now = 1_000_000;
+  const ag = [
+    { address: "t1", status: "done", since: now - 90_000, turn: 3 },
+    { address: "t2", status: "blocked", since: now - 10_000 },
+    { address: "t3", status: "blocked", since: now - 60_000 },
+    { address: "t4", status: "working", since: now - 99_000 },
+    { address: "t5", status: "blocked", since: null },
+    { address: "t6", status: "done", since: now - 95_000, turn: 1 },
+  ];
+  const opts = { nowMs: now, triageMap: { t6: { settled: true, settledTurn: 1 } } };
+  const q = attentionQueue(ag, opts);
+  assert.deepEqual(q.map((r) => r.address), ["t3", "t2", "t5", "t1"]); // t6 is settled, t4 is busy
+  const live = new Set(ag.map((a) => a.address));
+  let lap = { kind: "attention", seen: [] };
+  let s = stepLap(lap, q, live);
+  assert.equal(s.target, "t3");
+  assert.equal(s.left, 3);
+  assert.equal(lapLeft(s.lap, q, live), 3);
+  // t3 got its answer, t2's terminal closed, and t4 just got stuck
+  const later = attentionQueue(ag.map((a) => (a.address === "t3" ? { ...a, status: "working" } : a.address === "t4" ? { ...a, status: "blocked" } : a)), opts);
+  live.delete("t2");
+  s = stepLap(s.lap, later, live);
+  assert.equal(s.target, "t4");
+  s = stepLap(s.lap, later, live);
+  s = stepLap(s.lap, later, live);
+  assert.equal(s.target, "t1");
+  assert.equal(lapLeft(s.lap, later, live), 0);
+  assert.deepEqual(stepLap(s.lap, later, live), { lap: null, target: null, left: 0 });
+  // A lap over answers keeps to its own list, whoever else needs something
+  s = stepLap({ kind: "answers", only: ["t1", "gone", "t4"], seen: [] }, later, live);
+  assert.equal(s.target, "t1");
+  assert.equal(stepLap(s.lap, later, live).target, "t4");
+  assert.equal(stepLap(null, [], live).lap, null);
+});
+
+test("Ask Many: only sends where it can, and only counts real answers", () => {
+  const ag = [
+    { address: "t1", status: "idle", since: 100 },
+    { address: "t2", status: "blocked", since: 1 },
+    { address: "t3", status: "working", since: 300 },
+  ];
+  const plan = planAsk(ag, ["t1", "t2", "t3", "gone"]);
+  assert.deepEqual(plan.targets, ["t1", "t3"]);
+  assert.deepEqual(plan.held.map((h) => h.address), ["t2"]);
+  const many = Array.from({ length: 20 }, (_, i) => ({ address: `x${i}`, status: "idle" }));
+  assert.equal(planAsk(many, many.map((a) => a.address)).targets.length, 16);
+  assert.equal(planAsk(many, many.map((a) => a.address)).held.length, 4);
+
+  const ask = {
+    since: { t1: 100, t3: 200 },
+    results: [
+      { address: "t1", name: "Ann", ok: true },
+      { address: "t3", name: "Cy", ok: true },
+      { address: "t2", name: "Bo", ok: false, skipped: true, detail: "blocked" },
+      { address: "t7", ok: true },
+      { address: "t8", ok: false, status: "error" },
+      { address: "t9", ok: false, status: "waiting" },
+    ],
+  };
+  const stateOf = (list) => Object.fromEntries(askProgress(ask, list).rows.map((r) => [r.address, r.state]));
+  assert.deepEqual(stateOf(ag), { t1: "sent", t3: "working", t2: "skipped", t7: "gone", t8: "failed", t9: "waiting" });
+  const done = askProgress(ask, [{ address: "t1", status: "done", since: 900 }, { address: "t3", status: "blocked", since: 800 }]);
+  assert.equal(done.answered, 1);
+  assert.equal(done.blocked, 1);
+  assert.equal(done.delivered, 3);
+  assert.deepEqual(askProgress(null, ag).rows, []);
+});
+
+test("Hub: shown only while the helper is alive and offers the action", () => {
+  const now = 5_000_000;
+  const ready = { capabilities: ["broadcast"], updatedAt: now - 40_000 };
+  assert.equal(hubOffers(ready, "broadcast", now), true);
+  assert.equal(hubOffers(ready, "relay", now), false);
+  assert.equal(hubOffers({ ...ready, updatedAt: now - 120_000 }, "broadcast", now), false); // left over from last week
+  assert.equal(hubOffers({ capabilities: ["broadcast"] }, "broadcast", now), false);
+  assert.equal(hubOffers(null, "broadcast", now), false);
+});
+
+test("Pass the Baton and goals: best text wins, goals stay short and are cleaned up", () => {
+  assert.equal(batonText({ baton: { briefText: " ready \r\nnext " } }, "screen"), "ready \nnext");
+  assert.equal(batonText({ baton: {} }, "screen"), "screen");
+  const byKey = {
+    a: { available: true, key: "C:\\x|codex||t20", fetchedAt: 5, lastSummary: "old" },
+    b: { available: true, key: "C:\\y|claude||t20", fetchedAt: 9, lastSummary: "new" },
+    c: { available: true, key: "C:\\y|claude||t120", fetchedAt: 99 },
+  };
+  assert.equal(outlineOf({ byKey }, "t20").lastSummary, "new");
+  assert.equal(outlineOf({ byKey }, "t2"), null);
+  assert.equal(outlineOf(null, "t20"), null);
+  assert.equal(batonText({ lastSummary: "Fixed it.", editedFiles: ["a.js", { path: "b.js" }, null] }, "screen"), "Fixed it.\n\nFiles changed:\n- a.js\n- b.js");
+  assert.equal(batonText(null, " tail const {space} = x "), "tail const {space} = x");
+  assert.equal(batonText(null, "x".repeat(9000)).length, 6000);
+  const g = setGoalIn({ old: "gone", t1: "keep" }, "t2", "  ship\n the   fix ", ["t1", "t2"]);
+  assert.deepEqual(g, { t1: "keep", t2: "ship the fix" });
+  assert.deepEqual(setGoalIn(g, "t1", "", ["t1", "t2"]), { t2: "ship the fix" });
+  assert.equal(goalOf(setGoalIn({}, "t1", "y".repeat(300)), "t1").length, 120);
+  assert.equal(goalOf(null, "t1"), "");
+  assert.equal(goalOf({ t1: 5 }, "t1"), "");
+});
+
+test("Constellation: stars stay inside, apart, and put when neighbours come and go", () => {
+  const mk = (sizes) => sizes.map((n, g) => ({ key: `s${g}`, name: `s${g}`, stars: Array.from({ length: n }, (_, i) => ({ address: `t${g}-${i + 1}` })) }));
+  for (const [w, h] of [[1536, 760], [900, 500], [640, 900]]) {
+    for (const sizes of [[1], [3, 1], [6, 5, 4, 3, 2, 1], [8, 6, 5, 3, 1, 1, 1, 1, 1, 1, 1, 1]]) {
+      const out = layoutConstellation(mk(sizes), w, h);
+      assert.equal(out.length, sizes.length);
+      for (const c of out) {
+        for (const s of c.stars) assert.ok(s.x > 0 && s.x < w && s.y > 0 && s.y < h, `${w}x${h} ${s.x},${s.y}`);
+        for (let i = 0; i < c.stars.length; i++)
+          for (let j = i + 1; j < c.stars.length; j++) assert.ok(Math.hypot(c.stars[i].x - c.stars[j].x, c.stars[i].y - c.stars[j].y) >= 10, `${w}x${h} ${sizes} too close`);
+      }
+    }
+  }
+  const a = layoutConstellation(mk([4, 3]), 1200, 700);
+  const b = layoutConstellation(mk([5, 3]), 1200, 700);
+  for (const s of a[0].stars) {
+    const same = b[0].stars.find((q) => q.address === s.address);
+    assert.deepEqual([same.x, same.y], [s.x, s.y]);
+  }
+  assert.deepEqual(layoutConstellation([], 100, 100), []);
+  assert.deepEqual(layoutConstellation(mk([2]), 0, 100), []);
+});
+
+test("a Visit from outside the wall keeps every tile's size and swaps only the borrowed one", () => {
+  const leaf = (id, slotKey, weight) => ({ kind: "leaf", id, slotKey, weight });
+  const slots = ["a", "b", "c"].map((id) => ({ spaceId: id, name: id, terminal: `t-${id}` }));
+  const splitTree = {
+    kind: "run", id: "r0", dir: "row", weight: 1000,
+    children: [leaf("l0", slotKeyOf(slots[0]), 600), { kind: "run", id: "r1", dir: "column", weight: 400, children: [leaf("l1", slotKeyOf(slots[1]), 300), leaf("l2", slotKeyOf(slots[2]), 700)] }],
+  };
+  const target = { spaceId: "z", name: "z", terminal: "t-z" };
+  const visit = buildVisitState({ slots, splitTree, customTree: true }, target, { focusedSlotKey: slotKeyOf(slots[1]) });
+  const leaves = listTreeLeaves(visit.splitTree);
+  assert.deepEqual(leaves.map((l) => [l.id, l.slotKey, l.weight]), [["l0", slotKeyOf(slots[0]), 600], ["l1", slotKeyOf(target), 300], ["l2", slotKeyOf(slots[2]), 700]]);
+  assert.deepEqual(visit.slots.map(slotKeyOf), leaves.map((l) => l.slotKey));
+  assert.deepEqual(visit.visitReturnTo.splitTree, splitTree);
+});
+
+test("agents without labels are told apart, and a number stays with its agent", () => {
+  const a = (address, tab_name, status = "idle") => ({ address, tab_name, status, space_name: "api" });
+  const list = [a("t10", "2"), a("t2", "1"), a("t3", "Rook"), a("t4", "3")];
+  const names = agentNames(list, new Map([["t4", { name: "Juno" }]]));
+  assert.deepEqual(Object.fromEntries(names), { t2: "api #1", t10: "api #2", t3: "Rook", t4: "Juno" });
+  assert.deepEqual(agentNames([...list].reverse().map((x) => ({ ...x, status: "blocked" })), new Map([["t4", { name: "Juno" }]])).get("t10"), "api #2");
+  assert.equal(new Set(names.values()).size, list.length);
 });

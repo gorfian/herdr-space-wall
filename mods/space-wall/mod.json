@@ -1,22 +1,61 @@
 {
   "place": "none",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "title": "Space Wall",
-  "overlay": { "kind": "dialog", "width": 440, "height": 500 },
+  "overlay": {
+    "kind": "dialog",
+    "width": 440,
+    "height": 500
+  },
   "palette": [
     {
-      "title": "Space Wall: Toggle (Mission Control)",
+      "title": "Space Wall: Toggle",
       "command": "space-wall.toggle",
       "group": "Layout",
       "words": "tile spaces grid wall mission control shortcut ctrl shift a",
       "about": "Toggle Space Wall on or off (Ctrl+Shift+A) — remembers your arrangement and restores your layout on exit"
     },
     {
-      "title": "Space Wall: Jump to Next Agent Needing Attention",
+      "title": "Space Wall: Answer Lap: Next Agent That Needs You",
       "command": "space-wall.next_attention",
       "group": "Layout",
-      "words": "next attention blocked done needs you cycle jump agent space wall",
-      "about": "Cycle focus through blocked agents first, then done agents, across all tiles"
+      "words": "answer lap next attention blocked done needs you waiting cycle jump agent space wall",
+      "about": "Go to the agent that has waited longest. Run it again for the next one; it never moves on by itself"
+    },
+    {
+      "title": "Space Wall: Ask Many Agents",
+      "command": "space-wall.ask",
+      "group": "Layout",
+      "words": "ask many broadcast send message several agents prompt all bake-off compare space wall",
+      "about": "Send one message to the agents you tick, then step through their answers (needs the optional user-hub helper)"
+    },
+    {
+      "title": "Space Wall: Pass Work On to Another Agent",
+      "command": "space-wall.pass",
+      "group": "Layout",
+      "words": "pass baton relay hand off handoff send agent space wall",
+      "about": "Take the focused agent's latest result, edit it, and send it to another agent (needs the optional user-hub helper)"
+    },
+    {
+      "title": "Space Wall: Set a Goal for the Focused Tile",
+      "command": "space-wall.goal",
+      "group": "Layout",
+      "words": "goal pin note purpose title tile space wall",
+      "about": "Show one line under the tile's title that says what it is for"
+    },
+    {
+      "title": "Space Wall: Constellation",
+      "command": "space-wall.sky",
+      "group": "Layout",
+      "words": "constellation sky stars radar overview night agents space wall",
+      "about": "See every agent as a star; the ones waiting for you glow. Esc comes back"
+    },
+    {
+      "title": "Space Wall: Switch Look (Studio / Mission Control)",
+      "command": "space-wall.look",
+      "group": "Layout",
+      "words": "look style mission control studio amber brackets chrome appearance space wall",
+      "about": "Switch between the calm Studio look and Mission Control"
     },
     {
       "title": "Space Wall: Quick Jump to Agent / Tab / Space",
@@ -59,13 +98,6 @@
       "group": "Layout",
       "words": "viewer side panel preview file markdown html open hide wall",
       "about": "Open the Viewer in the side panel, or hide the panel when the Viewer is already showing"
-    },
-    {
-      "title": "Space Wall: Arrange Tiles (Split / Move / Merge)",
-      "command": "space-wall.arrange",
-      "group": "Layout",
-      "words": "arrange custom split move merge resize layout editor space wall",
-      "about": "Open the visual Arrange canvas to split, move, resize, or merge Space Wall tiles"
     },
     {
       "title": "Space Wall: Saved Presets & Templates",
@@ -131,53 +163,11 @@
       "about": "Reset all dragged row and column splits back to even proportions"
     },
     {
-      "title": "Space Wall: Promote Focused Tile to Hero",
-      "command": "space-wall.promote",
-      "group": "Layout",
-      "words": "hero focus promote first tile wall",
-      "about": "Swap the focused tile into slot #1 (the Hero slot in Focus mode)"
-    },
-    {
-      "title": "Space Wall: Move Focused Tile Left",
-      "command": "space-wall.move_left",
-      "group": "Layout",
-      "words": "swap move reorder tile left wall",
-      "about": "Shift the focused tile one slot earlier in the wall"
-    },
-    {
-      "title": "Space Wall: Move Focused Tile Right",
-      "command": "space-wall.move_right",
-      "group": "Layout",
-      "words": "swap move reorder tile right wall",
-      "about": "Shift the focused tile one slot later in the wall"
-    },
-    {
       "title": "Space Wall: Cycle Companion Art Pack",
       "command": "space-wall.pack",
       "group": "Layout",
       "words": "companions art pack cats critters bots studio minimal avatar sprites wall",
       "about": "Cycle Space Wall companion art packs (Cats, Critters, Bots, Studio vector, Minimal geometric)"
-    },
-    {
-      "title": "Space Wall: Toggle Companion Sprites",
-      "command": "space-wall.cats",
-      "group": "Layout",
-      "words": "cats critters bots companions lounge sprites icons wall",
-      "about": "Show or hide companion sprites on tile headers and the bottom Lounge dock"
-    },
-    {
-      "title": "Space Wall: Current Space Agents",
-      "command": "space-wall.space",
-      "group": "Layout",
-      "words": "tile agent wall current space",
-      "about": "Tile all live agents inside the current space"
-    },
-    {
-      "title": "Space Wall: All Live Agents",
-      "command": "space-wall.all",
-      "group": "Layout",
-      "words": "tile all agents grid wall",
-      "about": "Tile every live agent across all spaces and peered machines"
     },
     {
       "title": "Space Wall: Provider Quota Dashboard",
@@ -201,13 +191,6 @@
       "about": "Open the Ground Control mini-chat copilot to reshape the wall, visit/compare agents, or ask questions"
     },
     {
-      "title": "Space Wall: Letter Jump to Tile",
-      "command": "space-wall.jump",
-      "group": "Layout",
-      "words": "letter jump station hint key focus tile space wall",
-      "about": "Show fixed letter hints (A-L) for every visible tile and jump in one keystroke"
-    },
-    {
       "title": "Space Wall: Toggle Files / Changes Drawer",
       "command": "space-wall.files",
       "group": "Layout",
@@ -229,11 +212,11 @@
       "about": "Step forward in Space Wall's focus history"
     },
     {
-      "title": "Space Wall: Decisions & Studio Inbox",
+      "title": "Space Wall: Crew Decisions & Notes",
       "command": "space-wall.comms",
       "group": "Layout",
       "words": "decisions studio inbox comms threads leases librarian approve hub space wall",
-      "about": "Open the native Decisions & Studio Inbox popover (1-click decisions, threads, advisory leases)"
+      "about": "Open decisions and notes published by an optional helper mod"
     },
     {
       "title": "Space Wall: Return from Visit / Compare",

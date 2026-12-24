@@ -1,0 +1,5 @@
+{
+  "name": "space-wall-user-hub",
+  "version": "1.0.0",
+  "description": "Optional zero-server User-as-Hub companion mod for Space Wall (Ask Many broadcast, Answer Lap peek, and Pass the Baton relay via safe hc send/read)"
+}

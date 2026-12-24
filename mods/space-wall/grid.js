@@ -138,6 +138,28 @@ export function wallLabels(terminals) {
   return labels;
 }
 
+/**
+ * What to call each agent: its label, else the name someone gave its pane or tab, else its space.
+ * Agents that would share a name get "#1", "#2" in terminal order, so a number never moves to another
+ * agent when a status changes.
+ */
+export function agentNames(agents, labels = new Map()) {
+  const named = (value) => {
+    const s = String(value ?? "").trim();
+    return /^\d+$/.test(s) ? "" : s; // an unnamed tab is called by its position
+  };
+  const base = (a) => labels.get(a.address)?.name || named(a.pane_name) || named(a.tab_name) || a.space_name || a.address;
+  const order = (a, b) => a.address.length - b.address.length || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+  const groups = new Map();
+  for (const a of [...(agents ?? [])].filter((x) => x?.address).sort(order)) {
+    const name = base(a);
+    groups.set(name, [...(groups.get(name) ?? []), a.address]);
+  }
+  const out = new Map();
+  for (const [name, list] of groups) list.forEach((address, i) => out.set(address, list.length > 1 ? `${name} #${i + 1}` : name));
+  return out;
+}
+
 export function labelTab(item, labels) {
   const tag = labels.get(item.terminal);
   if (!tag) return item;
@@ -3896,7 +3918,11 @@ export function buildVisitState(saved, targetSlot, { focusedSlotKey = null, focu
 
   const borrowedKey = slotKeyOf(saved.slots[borrowIdx]);
   const nextSlots = saved.slots.map((s, i) => (i === borrowIdx ? { ...targetSlot } : { ...s }));
-  const nextTree = saved.splitTree ? replaceLeafSlotKey(saved.splitTree, borrowedKey, targetKey) : null;
+  // Only the borrowed tile's name changes, so every size stays as it was. Without a matching tile the caller builds
+  // a fresh tree from the slots.
+  const leaf = listTreeLeaves(saved.splitTree).find((l) => l.slotKey === borrowedKey);
+  const swapped = leaf ? replaceLeafSlotKey(saved.splitTree, leaf.id, targetKey) : null;
+  const nextTree = swapped?.ok ? swapped.tree : null;
   return {
     slots: nextSlots,
     splitTree: nextTree,
@@ -3961,11 +3987,13 @@ export function evaluateAgentTriage(agent, triageEntry, nowMs = Date.now(), { do
     }
   }
 
-  // Settled auto-wakes on blocked, working, or a newer turn count
+  // Settled auto-wakes on blocked, working, or a later finish: the time its state last changed, or a turn count
+  // where the caller has one (Herdr's agents() has none).
   const settledActive =
     Boolean(entry.settled) &&
     effectiveStatus === "done" &&
-    turn <= (Number(entry.settledTurn) || 0);
+    turn <= (Number(entry.settledTurn) || 0) &&
+    (!entry.settledSince || Number(agent?.since) === Number(entry.settledSince));
 
   // Snooze auto-wakes on expiry or blocked
   const snoozedActive =
@@ -4061,24 +4089,6 @@ export function resolveMachineVitals(payload, machineName = "local") {
 const JUMP_KEYS = ["A", "S", "D", "F", "J", "K", "L", "G", "H", "Q", "W", "E"];
 
 /**
- * Assign fixed home-row-first letter hints to visible tiles for 1-key Letter Jump.
- */
-export function assignJumpHints(slots = [], allSpaces = []) {
-  const byId = new Map((allSpaces ?? []).map((s) => [s.id, s]));
-  return (slots ?? []).slice(0, JUMP_KEYS.length).map((slot, idx) => {
-    const sp = slot?.spaceId ? byId.get(slot.spaceId) : null;
-    return {
-      key: JUMP_KEYS[idx],
-      slotIdx: idx,
-      slotKey: slotKeyOf(slot),
-      name: slot?.empty ? "New tile" : (slot?.name || sp?.name || `Tile ${idx + 1}`),
-      machine: sp?.machine || null,
-      terminal: slot?.terminal || null,
-    };
-  });
-}
-
-/**
  * Instant deterministic parser for Ground Control ("Major Tom").
  * Executes common Space Wall actions in <5ms with 0 LLM tokens;
  * returns `{ handled: false }` for free-form natural language so an optional
@@ -4160,7 +4170,7 @@ export function parseMayorCommand(rawInput) {
     return { handled: true, actions: [{ kind: "visitKeep" }], reply: "Locked this arrangement in." };
   }
   if (low === "jump" || low === "letters") {
-    return { handled: true, actions: [{ kind: "openJump" }], reply: "Station badges up — press any tile letter." };
+    return { handled: true, actions: [{ kind: "openJump" }], reply: "Type a name to jump." };
   }
   if (low === "hide files" || low === "close files" || low === "files off") {
     return { handled: true, actions: [{ kind: "setFilesDrawer", mode: "off" }], reply: "Closed the in-wall Files & Changes drawer." };
@@ -4175,7 +4185,16 @@ export function parseMayorCommand(rawInput) {
     return { handled: true, actions: [{ kind: "wallCmd", cmd: "quota" }], reply: "Pulling up Provider Quota & reset countdowns." };
   }
   if (low === "arrange" || low === "editor") {
-    return { handled: true, actions: [{ kind: "wallCmd", cmd: "arrange" }], reply: "Opening the visual Arrange canvas." };
+    return { handled: true, actions: [], reply: "Arrange right on the wall: drag a tile by its title bar, drag a border to resize, or use + Space to add one." };
+  }
+  if (low === "next" || low === "lap" || low === "answer lap") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "next_attention" }], reply: "On to whoever has waited longest." };
+  }
+  if (low === "ask" || low === "ask many" || low === "ask all") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "ask" }], reply: "Pick who should get it." };
+  }
+  if (low === "sky" || low === "constellation") {
+    return { handled: true, actions: [{ kind: "wallCmd", cmd: "sky" }], reply: "Lights down." };
   }
   if (low === "reset" || low === "reset wall") {
     return { handled: true, actions: [{ kind: "resetWall" }], reply: "Wall reset to fresh auto defaults." };
@@ -4253,7 +4272,7 @@ export function parseMayorCommand(rawInput) {
     return {
       handled: true,
       actions: [],
-      reply: "Try: 2x2 · 3x2 · focus · dark/light · visit <name> · compare <a> <b> · back · keep · jump · files · quota · stage <act|still|off> · star <query> · settle/snooze/pin <name> · save <preset> — or ask anything in plain English!",
+      reply: "Try: 2x2 · 3x2 · focus · dark/light · visit <name> · compare <a> <b> · back · keep · next · ask · sky · jump · files · quota · stage <act|still|off> · star <query> · settle/snooze/pin <name> · save <preset> — or ask anything in plain English!",
     };
   }
   return { handled: false };
@@ -4390,4 +4409,196 @@ export function suggestMayorChips({
   if (hasQuota) push("quota", "Quota", "quota", { kind: "wallCmd", cmd: "quota" }, false);
   push("theme", dark ? "Light" : "Dark", dark ? "light" : "dark", { kind: "wallCmd", cmd: `theme:${dark ? "light" : "dark"}` }, false);
   return chips.slice(0, 6);
+}
+
+// ── Working with many agents: Answer Lap, Ask Many, Pass the Baton, goals ─────────
+
+/** Agents that want the person, longest wait first: blocked ones before finished ones. */
+export function attentionQueue(agentList, { triageMap = null, doneSinceMap = null, nowMs = Date.now(), doneGraceMs = 2000 } = {}) {
+  const rows = [];
+  for (const a of Array.isArray(agentList) ? agentList : []) {
+    if (!a?.address) continue;
+    const tr = evaluateAgentTriage(a, triageMap?.[a.address], nowMs, { doneGraceMs, doneSinceMs: doneSinceMap?.[a.address] });
+    if (!tr.needsAttention) continue;
+    const since = Number(a.since);
+    rows.push({ address: a.address, blocked: tr.effectiveStatus === "blocked", since: since > 0 ? since : Infinity });
+  }
+  rows.sort((a, b) => Number(b.blocked) - Number(a.blocked) || (a.since === b.since ? 0 : a.since - b.since));
+  return rows;
+}
+
+/**
+ * One step of a lap. A lap only ever moves when the person asks it to: moving the keyboard on its own could send
+ * half a sentence to the wrong agent.
+ *
+ * `lap` is `{ kind, seen, at, label, only? }`. An "attention" lap asks for the live queue every time, so agents that
+ * start waiting halfway through are included and answered ones drop out. An "answers" lap walks the fixed list `only`.
+ * Returns `{ lap, target, left }`; `lap` is null once nobody is left.
+ */
+export function stepLap(lap, queue, liveAddresses) {
+  const live = liveAddresses instanceof Set ? liveAddresses : new Set(liveAddresses ?? []);
+  const seen = Array.isArray(lap?.seen) ? lap.seen : [];
+  const pool = lap?.kind === "answers" ? (lap.only ?? []) : (queue ?? []).map((q) => q.address);
+  const waiting = pool.filter((a) => live.has(a) && !seen.includes(a));
+  if (!waiting.length) return { lap: null, target: null, left: 0 };
+  const target = waiting[0];
+  return { lap: { ...lap, seen: [...seen, target], at: target }, target, left: waiting.length - 1 };
+}
+
+/** How many stops come after the current one, for "2 more". */
+export function lapLeft(lap, queue, liveAddresses) {
+  if (!lap) return 0;
+  const step = stepLap(lap, queue, liveAddresses);
+  return step.target ? step.left + 1 : 0;
+}
+
+export const HUB_FRESH_MS = 90000; // the helper announces itself every 30 s
+
+/** True while the optional user-hub helper is running and offers `capability`. */
+export function hubOffers(ready, capability, nowMs = Date.now()) {
+  if (!ready || typeof ready !== "object" || !Array.isArray(ready.capabilities)) return false;
+  const age = nowMs - Number(ready.updatedAt);
+  return age > -HUB_FRESH_MS && age < HUB_FRESH_MS && ready.capabilities.includes(capability);
+}
+
+export const ASK_MAX = 16;
+
+/** Splits chosen agents into those a message can go to now and those it can't, with the reason in plain words. */
+export function planAsk(agentList, chosen) {
+  const want = new Set(chosen ?? []);
+  const targets = [];
+  const held = [];
+  for (const a of agentList ?? []) {
+    if (!a?.address || !want.has(a.address)) continue;
+    if (a.status === "blocked") held.push({ address: a.address, reason: "waiting for your answer" });
+    else if (targets.length >= ASK_MAX) held.push({ address: a.address, reason: `over the limit of ${ASK_MAX}` });
+    else targets.push(a.address);
+  }
+  return { targets, held };
+}
+
+/**
+ * Where each agent stands after a message went out. `ask` is `{ since: { address: since }, results }`, with `since`
+ * as it was just before sending. "answered" needs a state change after that, so an agent that was already idle
+ * never counts as an answer. (Looking at a finished agent leaves its `since` alone.)
+ */
+export function askProgress(ask, agentList) {
+  const byAddr = new Map((agentList ?? []).map((a) => [a.address, a]));
+  const rows = (ask?.results ?? []).map((r) => {
+    const a = byAddr.get(r.address);
+    const base = { address: r.address, name: r.name || r.address, detail: r.detail || "" };
+    if (r.skipped) return { ...base, state: "skipped" };
+    if (!r.ok) return { ...base, state: r.status === "waiting" || r.status === "pending" ? "waiting" : "failed" };
+    if (!a) return { ...base, state: "gone" };
+    if (a.status === "blocked") return { ...base, state: "blocked" };
+    if (a.status === "working") return { ...base, state: "working" };
+    const moved = Number(a.since) > 0 && Number(a.since) !== Number(ask?.since?.[r.address] ?? 0);
+    return { ...base, state: moved ? "answered" : "sent" };
+  });
+  const count = (s) => rows.filter((r) => r.state === s).length;
+  return { rows, answered: count("answered"), working: count("working"), blocked: count("blocked"), delivered: rows.filter((r) => !["skipped", "failed", "waiting"].includes(r.state)).length };
+}
+
+const BATON_MAX = 6000;
+
+/** The newest published outline entry for a terminal, or null. */
+export function outlineOf(result, terminal) {
+  if (!terminal || !result?.byKey || typeof result.byKey !== "object") return null;
+  const hits = Object.values(result.byKey).filter((e) => e?.available && String(e.key || "").endsWith(`|${terminal}`));
+  return hits.sort((a, b) => (Number(b.fetchedAt) || 0) - (Number(a.fetchedAt) || 0))[0] ?? null;
+}
+
+/** The text to hand from one agent to the next: a structured hand-off when one was published, else the screen's tail. */
+export function batonText(handoff, screenText = "") {
+  const clean = (v) => String(v ?? "").replace(/\r\n?/g, "\n").trim();
+  const brief = clean(handoff?.baton?.briefText);
+  if (brief) return brief.slice(0, BATON_MAX);
+  const summary = clean(handoff?.lastSummary);
+  if (summary) {
+    const files = (Array.isArray(handoff.editedFiles) ? handoff.editedFiles : [])
+      .map((f) => clean(typeof f === "string" ? f : f?.path))
+      .filter(Boolean)
+      .slice(0, 12);
+    return (summary + (files.length ? `\n\nFiles changed:\n${files.map((f) => `- ${f}`).join("\n")}` : "")).slice(0, BATON_MAX);
+  }
+  return clean(screenText).slice(-BATON_MAX);
+}
+
+export const GOAL_MAX = 120;
+
+/** Sets or clears one terminal's goal. Goals of terminals that are gone are dropped when `live` is given. */
+export function setGoalIn(goals, terminal, text, live = null) {
+  const next = {};
+  const alive = live ? new Set(live) : null;
+  for (const [k, v] of Object.entries(goals && typeof goals === "object" ? goals : {})) {
+    if (typeof v === "string" && v.trim() && (!alive || alive.has(k))) next[k] = v;
+  }
+  const goal = String(text ?? "").replace(/\s+/g, " ").trim().slice(0, GOAL_MAX);
+  if (!terminal) return next;
+  if (goal) next[terminal] = goal;
+  else delete next[terminal];
+  return next;
+}
+
+export function goalOf(goals, terminal) {
+  const g = goals && typeof goals === "object" ? goals[terminal] : "";
+  return typeof g === "string" ? g.trim().slice(0, GOAL_MAX) : "";
+}
+
+// ── Constellation: every agent as a star, each space as a cluster ────────────────
+
+function hash01(str, salt = 0) {
+  let h = 2166136261 ^ salt;
+  for (const ch of String(str)) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
+  h = Math.imul(h ^ (h >>> 15), 2246822507);
+  h = Math.imul(h ^ (h >>> 13), 3266489909);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/**
+ * Places clusters and stars inside `w` x `h`. A star's spot comes from its own address, so stars don't move when
+ * others come and go; only a clash with one placed before it nudges a star to its next spot.
+ * `groups` is `[{ key, name, stars: [{ address, ... }] }]`.
+ */
+export function layoutConstellation(groups, w, h, { minGap = 30, pad = 24 } = {}) {
+  const list = (groups ?? []).filter((g) => g?.stars?.length);
+  const n = list.length;
+  if (!n || !(w > 0) || !(h > 0)) return [];
+  // Rows of cells rather than one ring: a ring wastes the middle and crowds with many spaces.
+  let best = { cols: 1, size: 0 };
+  for (let cols = 1; cols <= n; cols++) {
+    const size = Math.min((w - pad * 2) / cols, (h - pad * 2) / Math.ceil(n / cols));
+    if (size > best.size + 0.01) best = { cols, size };
+  }
+  const rows = Math.ceil(n / best.cols);
+  const cellW = (w - pad * 2) / best.cols;
+  const cellH = (h - pad * 2) / rows;
+  return list.map((g, i) => {
+    const row = Math.floor(i / best.cols);
+    const inRow = row === rows - 1 ? n - row * best.cols : best.cols;
+    const shift = ((best.cols - inRow) * cellW) / 2;
+    const cx = pad + shift + ((i % best.cols) + 0.5) * cellW + (hash01(g.key, 7) - 0.5) * cellW * 0.12;
+    const cy = pad + (row + 0.5) * cellH + (hash01(g.key, 11) - 0.5) * cellH * 0.1;
+    const rx = Math.max(8, Math.min(cellW * 0.34, 190));
+    const ry = Math.max(8, Math.min(cellH * 0.28, 130));
+    const placed = [];
+    for (const s of [...g.stars].sort((a, b) => String(a.address).localeCompare(String(b.address), "en", { numeric: true }))) {
+      let spot = null;
+      let far = -1;
+      for (let k = 0; k < 24; k++) {
+        const ang = hash01(s.address, 101 + k) * Math.PI * 2;
+        const rad = g.stars.length === 1 ? 0.25 : Math.sqrt(0.08 + 0.92 * hash01(s.address, 501 + k));
+        const x = cx + Math.cos(ang) * rad * rx;
+        const y = cy + Math.sin(ang) * rad * ry;
+        const near = placed.reduce((m, q) => Math.min(m, Math.hypot(q.x - x, (q.y - y) * 1.6)), Infinity);
+        if (near > far) {
+          far = near;
+          spot = { x, y };
+        }
+        if (near >= minGap) break;
+      }
+      placed.push({ ...s, x: spot.x, y: spot.y });
+    }
+    return { key: g.key, name: g.name, x: cx, y: cy, rx, ry, stars: placed };
+  });
 }
