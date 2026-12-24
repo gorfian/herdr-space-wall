@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  normalizeTileViews,
+  setSlotView,
+  slotViewOf,
   COMPANION_PACKS,
   MAX_SPLIT_DEPTH,
   WALL_TEMPLATES,
@@ -32,7 +35,9 @@ import {
   extractNodeWeights,
   extractZeroPxMods,
   filterQuickJumpItems,
+  findBorderIntersections,
   findLeafBySlotKey,
+  findLocalResizePlan,
   findSpawnedTerminal,
   fitTabBudgetsForWidth,
   formatElapsed,
@@ -45,6 +50,8 @@ import {
   hasDeadSlotTerminal,
   hasMergeableSpaces,
   hiddenUrgentStatus,
+  hitTestCornerHandle,
+  hitTestDockDrop,
   hitTestTileDrop,
   insertLeafAtOuterEdge,
   insertLeafAtSeam,
@@ -61,13 +68,16 @@ import {
   maxJsonDepth,
   mergeSeamBranch,
   moveLeafInTree,
+  moveLeafToOuterEdge,
   moveSlot,
   nextAttentionTarget,
   normalizeDensity,
   normalizePack,
   packMeta,
+  nextMayorReply,
   parseMayorCommand,
   parseWallCommand,
+  pickMayorComparePair,
   pickOuterPlusHostSeams,
   pickSpaceTerminals,
   pickThemeName,
@@ -79,10 +89,13 @@ import {
   removeLeafInTree,
   removeSlot,
   replaceLeafSlotKey,
+  resizeLocalSeam,
   resizeTreePair,
   resolveCompanionAvatar,
+  resolveCornerDrag,
   resolveMachineVitals,
   resolveQuickJumpSelection,
+  resolveSeamDrag,
   resolveSnapshotToLive,
   resolveSpaceSpecList,
   resolveTerminalTelemetry,
@@ -90,8 +103,10 @@ import {
   sanitizeAvatarPath,
   selectStageFrame,
   slotOwnsSpace,
+  snapBorderDrag,
   splitTreeDepth,
   stepFocusHistory,
+  suggestMayorChips,
   suggestUniqueSpaceName,
   summarizeQuotaBadges,
   swapRunSiblings,
@@ -1725,8 +1740,585 @@ test("computeSinceYouLeft, telemetry helpers, jump hints, and Mayor command pars
 
   assert.equal(parseMayorCommand("2x2").handled, true);
   assert.equal(parseMayorCommand("2x2").actions[0].cmd, "set:2x2:");
+  for (const ask of ["3x3", "hi, pls set up 3x3 equally spaced grid!", "give me a 3 by 3 grid", "make it 3×3", "pls configure 3x3 equalized!", "3x3 pls!", "switch from 2x2 to 3x3"]) {
+    assert.equal(parseMayorCommand(ask).actions?.[0]?.cmd, "set:3x3:", ask);
+  }
+  for (const other of ["why is 3x3 not working?", "set 5x5 grid", "no 3x3 please", "2x2 or 3x3", "save 3x3 wall", "visit 3x3", "how many agents use 2x2"]) {
+    assert.doesNotMatch(parseMayorCommand(other).actions?.[0]?.cmd ?? "", /^set:/, other);
+  }
+  const res = { id: "m-1", reply: "hi", actions: [{ kind: "wallCmd", cmd: "equalize" }], at: 1000 };
+  assert.equal(nextMayorReply(null, null, 1000), null);
+  assert.equal(nextMayorReply(res, "m-1", 2000), null);
+  assert.deepEqual(nextMayorReply(res, "m-0", 2000), { id: "m-1", reply: "hi", actions: res.actions });
+  assert.deepEqual(nextMayorReply(res, undefined, 90000), { id: "m-1", reply: "hi", actions: [] });
+  assert.deepEqual(nextMayorReply(res, undefined, 3600000), { id: "m-1", reply: "", actions: [] });
   assert.equal(parseMayorCommand("compare Orion and Olaf").actions[0].kind, "compare");
   assert.equal(parseMayorCommand("visit Nova").actions[0].target, "Nova");
   assert.equal(parseMayorCommand("star box2 blocked").actions[0].kind, "constellation");
   assert.equal(parseMayorCommand("how many agents are stuck on builds right now?").handled, false);
+
+  const dynChips = suggestMayorChips({
+    visiting: true,
+    blockedAgents: [{ name: "Blue Jay", terminal: "t5", spaceId: "s1" }],
+    comparePair: { a: "Blue Jay", b: "Nova", terminalA: "t5", spaceIdA: "s1", terminalB: "t6", spaceIdB: "s1" },
+    tileCount: 4,
+    hasQuota: true,
+    dark: false,
+  });
+  assert.equal(dynChips[0].action.kind, "visitBack");
+  const visitChip = dynChips.find((c) => c.id === "visit-blocked");
+  assert.equal(visitChip.action.terminal, "t5");
+  const cmpChip = dynChips.find((c) => c.id === "cmp-pair");
+  assert.equal(cmpChip.action.kind, "compare");
+  assert.equal(cmpChip.action.terminalA, "t5");
+  assert.equal(cmpChip.action.terminalB, "t6");
+  assert.ok(!dynChips.some((c) => c.id === "2x2")); // already 4 tiles
+
+  // Hide Files chip closes the drawer directly instead of cycling into Changes
+  const openFilesChips = suggestMayorChips({ tileCount: 4, filesOpen: true });
+  const hideChip = openFilesChips.find((c) => c.id === "files");
+  assert.equal(hideChip.label, "Hide Files");
+  assert.deepEqual(hideChip.action, { kind: "setFilesDrawer", mode: "off" });
+  assert.deepEqual(parseMayorCommand("hide files").actions, [{ kind: "setFilesDrawer", mode: "off" }]);
+  assert.deepEqual(parseMayorCommand("changes").actions, [{ kind: "setFilesDrawer", mode: "changes" }]);
+});
+
+test("nextAttentionTarget respects Lounge triage (settle, snooze, 2s debounce, unread, pin)", () => {
+  const now = 200000;
+  const ags = [
+    { address: "t1", status: "done", turn: 3 },
+    { address: "t2", status: "done", turn: 4 },
+    { address: "t3", status: "done", turn: 2 },
+    { address: "t4", status: "idle", turn: 1 },
+    { address: "t5", status: "idle", turn: 1 },
+  ];
+  const triageMap = {
+    t1: { settled: true, settledTurn: 3 },
+    t2: { snoozeUntil: now + 60000 },
+    t4: { pinned: true }, // pinned-only idle should be skipped by Next Attention
+    t5: { unread: true }, // manual unread should be picked up
+  };
+  const doneSinceMap = {
+    t3: now - 500, // still inside 2s done-debounce window
+  };
+  const hit = nextAttentionTarget(ags, null, { triageMap, doneSinceMap, nowMs: now, doneGraceMs: 2000 });
+  assert.equal(hit?.address, "t5");
+
+  // Once blocked arrives, it wakes through snooze and takes priority over unread
+  const agsWithBlocked = ags.map((a) => (a.address === "t2" ? { ...a, status: "blocked" } : a));
+  const blockedHit = nextAttentionTarget(agsWithBlocked, null, { triageMap, doneSinceMap, nowMs: now, doneGraceMs: 2000 });
+  assert.equal(blockedHit?.address, "t2");
+});
+
+test("pickMayorComparePair prioritizes blocked/done agents in 3+ agent spaces", () => {
+  const now = 300000;
+  const labels = new Map([
+    ["t1", { name: "Alpha" }],
+    ["t2", { name: "Beta" }],
+    ["t3", { name: "Gamma" }],
+  ]);
+  const ags = [
+    { address: "t1", space: "s1", space_name: "app", status: "working", turn: 1 },
+    { address: "t2", space: "s1", space_name: "app", status: "working", turn: 1 },
+    { address: "t3", space: "s1", space_name: "app", status: "done", turn: 2 },
+  ];
+  const pair = pickMayorComparePair(ags, { labels, nowMs: now });
+  assert.equal(pair.terminalA, "t3");
+  assert.equal(pair.a, "Gamma");
+  assert.equal(pair.terminalB, "t1");
+  assert.equal(pair.b, "Alpha");
+
+  // Settling the only done agent suppresses the stale compare suggestion
+  const settledPair = pickMayorComparePair(ags, {
+    labels,
+    triageMap: { t3: { settled: true, settledTurn: 2 } },
+    nowMs: now,
+  });
+  assert.equal(settledPair, null);
+});
+
+function leafRectMap(tree) {
+  return new Map(computeTreeRects(tree, 0, 0, 1000, 1000).leaves.map((l) => [l.id, l]));
+}
+
+function assertRectsClose(aMap, bMap, tol = 2.5) {
+  assert.equal(aMap.size, bMap.size);
+  for (const [id, a] of aMap) {
+    const b = bMap.get(id);
+    assert.ok(b, `missing leaf ${id}`);
+    assert.ok(Math.abs(a.x - b.x) <= tol, `${id}.x ${a.x} vs ${b.x}`);
+    assert.ok(Math.abs(a.y - b.y) <= tol, `${id}.y ${a.y} vs ${b.y}`);
+    assert.ok(Math.abs(a.w - b.w) <= tol, `${id}.w ${a.w} vs ${b.w}`);
+    assert.ok(Math.abs(a.h - b.h) <= tol, `${id}.h ${a.h} vs ${b.h}`);
+  }
+}
+
+test("findLocalResizePlan & resizeLocalSeam: 3x2 horizontal local drag moves only that column losslessly", () => {
+  const slots = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const tree = buildSplitTreeFromSlots(slots, { density: "3x2" });
+  const before = leafRectMap(tree);
+
+  // Middle column (l2 / l5) on the horizontal root seam (r1, index 0) at x = 0.5
+  const plan = findLocalResizePlan(tree, "r1", 0, 0.5);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.needsRefactor, true);
+  assert.equal(plan.isLocalSubsegment, true);
+  assert.deepEqual(plan.coupledLeafIds.sort(), ["l2", "l5"]);
+  // Exact zero-jump rectangle preservation before applying any delta!
+  assertRectsClose(before, leafRectMap(plan.refactoredTree));
+
+  // Apply +160 vertical delta to l2/l5 ONLY
+  const res = resizeLocalSeam(tree, "r1", 0, 0.5, 160);
+  assert.equal(res.ok, true);
+  const after = leafRectMap(res.tree);
+  assert.ok(after.get("l2").h > before.get("l2").h + 140);
+  assert.ok(after.get("l5").h < before.get("l5").h - 140);
+  // Left (l1, l4) and right (l3, l6) columns are 100% untouched!
+  for (const untouched of ["l1", "l4", "l3", "l6"]) {
+    assert.ok(Math.abs(after.get(untouched).h - before.get(untouched).h) <= 2.5, `${untouched} height drifted`);
+    assert.ok(Math.abs(after.get(untouched).w - before.get(untouched).w) <= 2.5, `${untouched} width drifted`);
+  }
+});
+
+test("findLocalResizePlan: staggered T-junction expands to minimal coupled pair while leaving 3rd column free", () => {
+  const slots = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const base = buildSplitTreeFromSlots(slots, { density: "3x2" });
+  // Widen l1 inside top row (r2, index 0) so l1 overhangs l4/l5, while l3/l6 stay aligned at x=666!
+  const staggered = resizeTreePair(base, "r2", 0, 120).tree;
+  const before = leafRectMap(staggered);
+
+  // Drag horizontal seam r1 under l1/l4 (x = 0.15): must couple {l1, l2, l4, l5} and leave {l3, l6} free!
+  const plan = findLocalResizePlan(staggered, "r1", 0, 0.15);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.needsRefactor, true);
+  assert.deepEqual(plan.coupledLeafIds.sort(), ["l1", "l2", "l4", "l5"]);
+  assertRectsClose(before, leafRectMap(plan.refactoredTree));
+
+  const res = resizeLocalSeam(staggered, "r1", 0, 0.15, 150);
+  assert.equal(res.ok, true);
+  const after = leafRectMap(res.tree);
+  assert.ok(after.get("l1").h > before.get("l1").h + 120);
+  assert.ok(after.get("l2").h > before.get("l2").h + 120);
+  // Right column l3/l6 stays untouched at 50/50!
+  assert.ok(Math.abs(after.get("l3").h - before.get("l3").h) <= 2.5);
+  assert.ok(Math.abs(after.get("l6").h - before.get("l6").h) <= 2.5);
+});
+
+test("findLocalResizePlan: symmetric vertical drag couples staggered column seam and Shift+drag spans full chain", () => {
+  const slots = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const base = buildSplitTreeFromSlots(slots, { density: "3x2" });
+  // Pivot and resize column 1 (l1/l4) vertically by +180
+  const col1Moved = resizeLocalSeam(base, "r1", 0, 0.15, 180).tree;
+  const splitters = computeTreeRects(col1Moved, 0, 0, 1000, 1000).splitters;
+  // Find vertical seam between column 1 and column 2 (x ~ 333)
+  const vSeam = splitters.find((s) => s.dir === "row" && Math.abs(s.x - 333) < 10);
+  assert.ok(vSeam, "expected vertical seam at x~333");
+  // Dragging that vertical seam at y=0.2 must couple both rows (l1, l4, l2, l5) because l1/l4 != l2/l5!
+  const vPlan = findLocalResizePlan(col1Moved, vSeam.runId, vSeam.index, 0.2);
+  assert.equal(vPlan.ok, true);
+  assert.deepEqual(vPlan.coupledLeafIds.sort(), ["l1", "l2", "l4", "l5"]);
+
+  // On aligned column-pivoted 3x2, Shift+drag (fullChain: true) on a horizontal seam couples all 3 columns
+  const colPivoted = findLocalResizePlan(base, "r1", 0, 0.15).refactoredTree;
+  const hSeam = computeTreeRects(colPivoted, 0, 0, 1000, 1000).splitters.find((s) => s.dir === "column" && s.x < 10);
+  assert.ok(hSeam);
+  const fullPlan = findLocalResizePlan(colPivoted, hSeam.runId, hSeam.index, 0.5, { fullChain: true });
+  assert.equal(fullPlan.ok, true);
+  assert.equal(fullPlan.coupledLeafIds.length, 6);
+  assertRectsClose(leafRectMap(colPivoted), leafRectMap(fullPlan.refactoredTree));
+});
+
+test("findLocalResizePlan: 3x3 grid and 2x2|1x1 asymmetric template localize horizontal drags cleanly", () => {
+  // 3x3 grid: drag between row 1 and row 2 in col 1 (l1 / l4) leaves l7 and cols 2 & 3 untouched
+  const slots9 = Array.from({ length: 9 }, (_, i) => ({ key: `s${i + 1}`, spaceId: `s${i + 1}`, terminal: `s${i + 1}` }));
+  const grid3x3 = buildSplitTreeFromSlots(slots9, { density: "3x3" });
+  const before9 = leafRectMap(grid3x3);
+  const res9 = resizeLocalSeam(grid3x3, "r1", 0, 0.15, 100);
+  assert.equal(res9.ok, true);
+  const after9 = leafRectMap(res9.tree);
+  assert.ok(after9.get("l1").h > before9.get("l1").h + 70);
+  assert.ok(after9.get("l4").h < before9.get("l4").h - 70);
+  for (const id of ["l7", "l2", "l5", "l8", "l3", "l6", "l9"]) {
+    assert.ok(Math.abs(after9.get(id).h - before9.get(id).h) <= 3.5, `3x3 ${id}.h drifted`);
+  }
+
+  // 2x2 | 1x1 template: drag horizontal seam between l1 and l3 leaves l2, l4, and l5 untouched
+  const tpl = buildTemplateWall("2x2-right", slots9.slice(0, 5));
+  const beforeTpl = leafRectMap(tpl.splitTree);
+  const hTpl = computeTreeRects(tpl.splitTree, 0, 0, 1000, 1000).splitters.find((s) => s.dir === "column");
+  assert.ok(hTpl);
+  const resTpl = resizeLocalSeam(tpl.splitTree, hTpl.runId, hTpl.index, 0.2, 140);
+  assert.equal(resTpl.ok, true);
+  const afterTpl = leafRectMap(resTpl.tree);
+  assert.ok(afterTpl.get("l1").h > beforeTpl.get("l1").h + 120);
+  assert.ok(Math.abs(afterTpl.get("l2").h - beforeTpl.get("l2").h) <= 2.5);
+  assert.ok(Math.abs(afterTpl.get("l5").w - beforeTpl.get("l5").w) <= 2.5);
+});
+
+test("hitTestDockDrop & moveLeafToOuterEdge support canvas edges, tile splits, swap, and off-canvas cancel", () => {
+  const slots = ["s1", "s2", "s3", "s4"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const tree = buildSplitTreeFromSlots(slots, { density: "2x2" });
+  const bounds = { x: 0, y: 36, w: 1200, h: 800 };
+
+  // Off-canvas cancels (returns null)
+  assert.equal(hitTestDockDrop(tree, -10, 400, bounds), null);
+  assert.equal(hitTestDockDrop(tree, 600, 10, bounds), null);
+  assert.equal(hitTestDockDrop(tree, 1250, 400, bounds), null);
+
+  // Outer canvas edges
+  const cLeft = hitTestDockDrop(tree, 8, 400, bounds, { allowSwap: false });
+  assert.equal(cLeft.kind, "canvas");
+  assert.equal(cLeft.side, "left");
+  assert.equal(cLeft.zone, "canvas-left");
+  assert.equal(cLeft.previewRect.h, 800);
+
+  const cBottom = hitTestDockDrop(tree, 600, 828, bounds, { allowSwap: false });
+  assert.equal(cBottom.kind, "canvas");
+  assert.equal(cBottom.side, "bottom");
+  assert.equal(cBottom.previewRect.w, 1200);
+
+  // Single-tile split (New Space: allowSwap false -> center still picks nearest edge, never dead)
+  const tileSplit = hitTestDockDrop(tree, 220, 200, bounds, { allowSwap: false });
+  assert.equal(tileSplit.kind, "tile");
+  assert.equal(tileSplit.leafId, "l1");
+  assert.ok(["left", "right", "top", "bottom"].includes(tileSplit.side));
+
+  // Existing tile drag: center swaps, self returns zone "self"
+  const tileSwap = hitTestDockDrop(tree, 900, 236, bounds, { fromLeafId: "l1", allowSwap: true });
+  assert.equal(tileSwap.kind, "tile");
+  assert.equal(tileSwap.leafId, "l2");
+  assert.equal(tileSwap.zone, "swap");
+
+  const selfHit = hitTestDockDrop(tree, 300, 236, bounds, { fromLeafId: "l1", allowSwap: true });
+  assert.equal(selfHit.zone, "self");
+
+  // moveLeafToOuterEdge moves l1 onto the outer right edge of the full canvas
+  const moved = moveLeafToOuterEdge(tree, "l1", "right");
+  assert.equal(moved.ok, true);
+  assert.equal(listTreeLeaves(moved.tree).length, 4);
+  const rMap = leafRectMap(moved.tree);
+  assert.ok(rMap.get("l1").x > 600);
+  assert.ok(rMap.get("l1").h > 995);
+});
+
+test("computeTreeRects(gap), hitTestDockDrop(ok/rect agreement), and resolveSeamDrag match Conrad UI contract", () => {
+  const slots6 = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const grid3x2 = buildSplitTreeFromSlots(slots6, { density: "3x2" });
+  const bounds = { x: 4, y: 40, w: 1200, h: 800 };
+  const gap = 18;
+
+  // computeTreeRects with gap=18 accounts for fixed seam pixels cleanly (no overlap, exact span)
+  const { leaves, splitters } = computeTreeRects(grid3x2, bounds.x, bounds.y, bounds.w, bounds.h, gap);
+  const row0 = leaves.filter((l) => ["l1", "l2", "l3"].includes(l.id));
+  const row0WidthSum = row0.reduce((s, l) => s + l.w, 0) + 2 * gap;
+  assert.ok(Math.abs(row0WidthSum - bounds.w) <= 1.5, `row0WidthSum ${row0WidthSum} vs ${bounds.w}`);
+  const hSeam = splitters.find((s) => s.runId === "r1" && s.index === 0);
+  assert.equal(hSeam.h, gap);
+  assert.equal(hSeam.w, bounds.w);
+
+  // resolveSeamDrag on middle column of 3x2 horizontal seam returns exact pixel segment + refactored tree
+  const midPlan = resolveSeamDrag(grid3x2, "r1", 0, { px: 604, py: hSeam.y + 9, bounds, gap });
+  assert.equal(midPlan.ok, true);
+  assert.equal(midPlan.needsRefactor, true);
+  assert.notEqual(midPlan.tree, grid3x2);
+  assert.equal(midPlan.segments.length, 1);
+  assert.ok(midPlan.segments[0].w > 350 && midPlan.segments[0].w < 420);
+  assert.equal(midPlan.segments[0].h, gap);
+
+  // When no refactor is needed (already single column seam), resolveSeamDrag returns the SAME tree object
+  const noopPlan = resolveSeamDrag(midPlan.tree, midPlan.runId, midPlan.index, {
+    px: midPlan.segments[0].x + midPlan.segments[0].w / 2,
+    py: midPlan.segments[0].y + 9,
+    bounds,
+    gap,
+  });
+  assert.equal(noopPlan.ok, true);
+  assert.equal(noopPlan.needsRefactor, false);
+  assert.equal(noopPlan.tree, midPlan.tree);
+
+  // hitTestDockDrop pre-validates depth guard on 2x2|1x1 top/bottom canvas edge!
+  const tpl = buildTemplateWall("2x2-right", slots6.slice(0, 5));
+  const blockedTop = hitTestDockDrop(tpl.splitTree, 600, bounds.y + 5, bounds, { gap });
+  assert.equal(blockedTop.zone, "canvas-top");
+  assert.equal(blockedTop.leafId, "");
+  assert.equal(blockedTop.ok, false);
+  assert.equal(blockedTop.reason, "depth");
+  assert.ok(blockedTop.rect && blockedTop.rect.w > 0);
+
+  // hitTestDockDrop landing rect agrees pixel-for-pixel with actual insertLeafAtOuterEdge result (equal share!)
+  const okRight = hitTestDockDrop(grid3x2, bounds.x + bounds.w - 6, bounds.y + 300, bounds, { gap });
+  assert.equal(okRight.zone, "canvas-right");
+  assert.equal(okRight.ok, true);
+  assert.equal(okRight.reason, "");
+  const actual = insertLeafAtOuterEdge(grid3x2, "right", "new:1");
+  assert.equal(actual.ok, true);
+  const actualLeaf = computeTreeRects(actual.tree, bounds.x, bounds.y, bounds.w, bounds.h, gap).leaves.find((l) => l.slotKey === "new:1");
+  assert.ok(Math.abs(okRight.rect.x - actualLeaf.x) <= 0.5);
+  assert.ok(Math.abs(okRight.rect.w - actualLeaf.w) <= 0.5);
+  // Equal share across 3+1=4 columns (~25% of usable width, not 35%)
+  assert.ok(actualLeaf.w < bounds.w * 0.27 && actualLeaf.w > bounds.w * 0.22);
+});
+
+test("property stress test: 150 random split/drag/dock operations preserve invariants with zero visual jump", () => {
+  let seed = 0x5eed1234;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+  const bounds = { x: 4, y: 40, w: 1440, h: 860 };
+  const gap = 18;
+
+  const initialSlots = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  let tree = buildSplitTreeFromSlots(initialSlots, { density: "3x2" });
+  let nextSlotSeq = 7;
+
+  for (let step = 0; step < 150; step++) {
+    const beforeLeaves = leafRectMap(tree);
+    const { splitters } = computeTreeRects(tree, bounds.x, bounds.y, bounds.w, bounds.h, gap);
+    const op = rand();
+
+    if (splitters.length && op < 0.65) {
+      // Pick a random splitter & random point along its cross axis and run resolveSeamDrag
+      const s = pick(splitters);
+      const px = s.dir === "row" ? s.x + s.w / 2 : s.x + rand() * s.w;
+      const py = s.dir === "row" ? s.y + rand() * s.h : s.y + s.h / 2;
+      const chain = rand() < 0.2;
+      const plan = resolveSeamDrag(tree, s.runId, s.index, { px, py, bounds, gap, chain });
+      assert.equal(plan.ok, true, `step ${step}: resolveSeamDrag failed`);
+      assert.ok(splitTreeDepth(plan.tree) <= MAX_SPLIT_DEPTH);
+      assert.ok(plan.segments.length >= 1);
+      // Zero-jump invariant before any resize delta
+      assertRectsClose(beforeLeaves, leafRectMap(plan.tree), 3.0);
+
+      // Apply a random resize delta on the resolved boundary
+      const delta = Math.round((rand() - 0.5) * 260);
+      const resized = resizeTreePair(plan.tree, plan.runId, plan.index, delta, 0.14);
+      if (resized.ok) {
+        tree = resized.tree;
+        assert.ok(splitTreeDepth(tree) <= MAX_SPLIT_DEPTH);
+        assert.equal(listTreeLeaves(tree).length, beforeLeaves.size);
+      }
+    } else if (op < 0.85) {
+      // Random dock-drop hit-test and execution (existing tile move or new space insert)
+      const leaves = listTreeLeaves(tree);
+      const isMove = leaves.length >= 2 && rand() < 0.65;
+      const fromLeafId = isMove ? pick(leaves).id : null;
+      const px = bounds.x + rand() * bounds.w;
+      const py = bounds.y + rand() * bounds.h;
+      const hit = hitTestDockDrop(tree, px, py, bounds, { fromLeafId, gap });
+      assert.ok(hit !== null, `step ${step}: inside bounds must not be null`);
+      if (hit.ok && hit.zone !== "swap") {
+        let nextRes;
+        if (fromLeafId) {
+          nextRes = hit.kind === "canvas" ? moveLeafToOuterEdge(tree, fromLeafId, hit.side) : moveLeafInTree(tree, fromLeafId, hit.leafId, hit.side);
+        } else {
+          const sk = `s${nextSlotSeq++}`;
+          nextRes = hit.kind === "canvas" ? insertLeafAtOuterEdge(tree, hit.side, sk) : insertLeafInTree(tree, hit.leafId, hit.side, sk);
+        }
+        assert.equal(nextRes.ok, true, `step ${step}: hitTestDockDrop said ok=true (${hit.zone}) but execution failed (${nextRes.reason})`);
+        // Preview rect must agree pixel-for-pixel with actual landing rect!
+        const landedId = fromLeafId ? fromLeafId : nextRes.leafId;
+        const landed = computeTreeRects(nextRes.tree, bounds.x, bounds.y, bounds.w, bounds.h, gap).leaves.find((l) => l.id === landedId);
+        assert.ok(landed, `step ${step}: landed leaf missing`);
+        assert.ok(Math.abs(hit.rect.x - landed.x) <= 1.0, `step ${step}: rect.x mismatch ${hit.rect.x} vs ${landed.x}`);
+        assert.ok(Math.abs(hit.rect.y - landed.y) <= 1.0, `step ${step}: rect.y mismatch ${hit.rect.y} vs ${landed.y}`);
+        assert.ok(Math.abs(hit.rect.w - landed.w) <= 1.0, `step ${step}: rect.w mismatch ${hit.rect.w} vs ${landed.w}`);
+        assert.ok(Math.abs(hit.rect.h - landed.h) <= 1.0, `step ${step}: rect.h mismatch ${hit.rect.h} vs ${landed.h}`);
+        tree = nextRes.tree;
+      }
+    } else if (listTreeLeaves(tree).length > 3) {
+      // Remove a random leaf to keep tree sizes varied
+      const victim = pick(listTreeLeaves(tree));
+      const rem = removeLeafInTree(tree, victim.id);
+      if (rem.ok) tree = rem.tree;
+    }
+
+    // Global area conservation in unit square [0..1000]x[0..1000]
+    const finalLeaves = computeTreeRects(tree, 0, 0, 1000, 1000, 0).leaves;
+    const areaSum = finalLeaves.reduce((acc, l) => acc + l.w * l.h, 0);
+    assert.ok(Math.abs(areaSum - 1000000) <= 50, `step ${step}: area conservation violated (${areaSum})`);
+  }
+});
+
+test("snapBorderDrag snaps magnetically to parallel borders in adjacent columns/rows and respects Alt bypass", () => {
+  const slots6 = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const base = buildSplitTreeFromSlots(slots6, { density: "3x2" });
+  // Move column 1 horizontal border (l1/l4) down by +120 while column 2 (l2/l5) stays at 500
+  const moved = resizeLocalSeam(base, "r1", 0, 0.15, 120).tree;
+  const bounds = { x: 0, y: 0, w: 1200, h: 800 };
+  const gap = 8;
+  const { splitters } = computeTreeRects(moved, bounds.x, bounds.y, bounds.w, bounds.h, gap);
+  const col1H = splitters.find((s) => s.dir === "column" && s.x < 10);
+  const col2H = splitters.find((s) => s.dir === "column" && s.x > 300 && s.x < 600);
+  assert.ok(col1H && col2H);
+  const col2CenterY = col2H.y + col2H.h / 2;
+
+  // Dragging col1H within 9px of col2CenterY magnetically snaps onto col2CenterY and emits alignment guide
+  const snapped = snapBorderDrag(moved, col1H.runId, col1H.index, col2CenterY + 9, { bounds, gap, snapPx: 14 });
+  assert.equal(snapped.snapped, true);
+  assert.ok(Math.abs(snapped.coordPx - col2CenterY) <= 0.5);
+  assert.equal(snapped.guideSegments.length, 1);
+  assert.ok(snapped.guideSegments[0].w > 700, "guide should span aligned columns");
+
+  // Farther than snapPx -> no snap
+  const free = snapBorderDrag(moved, col1H.runId, col1H.index, col2CenterY + 40, { bounds, gap, snapPx: 14 });
+  assert.equal(free.snapped, false);
+  assert.equal(free.guideSegments.length, 0);
+
+  // Alt bypass disables snap even when right on target
+  const bypassed = snapBorderDrag(moved, col1H.runId, col1H.index, col2CenterY + 2, { bounds, gap, snapPx: 14, bypass: true });
+  assert.equal(bypassed.snapped, false);
+});
+
+test("findBorderIntersections, hitTestCornerHandle, and resolveCornerDrag handle 4-way crosses and T-junctions", () => {
+  const slots6 = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const grid3x2 = buildSplitTreeFromSlots(slots6, { density: "3x2" });
+  const bounds = { x: 0, y: 0, w: 1200, h: 800 };
+  const gap = 8;
+
+  // 3x2 grid has exactly 2 four-way crosses along the middle horizontal seam
+  const corners = findBorderIntersections(grid3x2, bounds, { gap });
+  assert.equal(corners.length, 2);
+  for (const c of corners) {
+    assert.equal(c.kind, "cross");
+    assert.equal(c.vSeams.length, 2); // top-row vertical + bottom-row vertical
+    assert.equal(c.hSeams.length, 1); // horizontal row boundary
+  }
+
+  // Hit-testing near the first cross resolves both vertical handles + horizontal handle cleanly
+  const hit = hitTestCornerHandle(grid3x2, corners[0].x + 5, corners[0].y - 4, bounds, { gap, radiusPx: 14 });
+  assert.ok(hit);
+  const resolved = resolveCornerDrag(grid3x2, hit, { bounds, gap });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.vHandles.length, 2);
+  assert.equal(resolved.hHandles.length, 1);
+  assert.equal(resolved.segments.length, 3);
+
+  // Asymmetric 2x2|1x1 template has 1 four-way cross + 1 T-junction where 2x2's horizontal seam meets E's vertical seam
+  const tpl = buildTemplateWall("2x2-right", slots6.slice(0, 5));
+  const tplCorners = findBorderIntersections(tpl.splitTree, bounds, { gap });
+  assert.equal(tplCorners.length, 2);
+  assert.ok(tplCorners.some((c) => c.kind === "cross"));
+  const tJunc = tplCorners.find((c) => c.kind === "t-junction");
+  assert.ok(tJunc);
+  const tRes = resolveCornerDrag(tpl.splitTree, tJunc, { bounds, gap });
+  assert.equal(tRes.ok, true);
+  assert.equal(tRes.vHandles.length, 1);
+  assert.equal(tRes.hHandles.length, 1);
+});
+
+test("QA regressions: NaN coords rejected cleanly and 2x2|1x1 gap=18 refactor stays sub-pixel zero-jump", () => {
+  const slots5 = ["s1", "s2", "s3", "s4", "s5"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const tpl = buildTemplateWall("2x2-right", slots5);
+  const bounds = { x: 4, y: 40, w: 1200, h: 800 };
+  const gap = 18;
+
+  // NaN / Infinity inputs never bypass bounds checks
+  assert.equal(hitTestDockDrop(tpl.splitTree, Number.NaN, 100, bounds, { gap }), null);
+  assert.equal(hitTestDockDrop(tpl.splitTree, 100, Number.POSITIVE_INFINITY, bounds, { gap }), null);
+  assert.equal(hitTestCornerHandle(tpl.splitTree, Number.NaN, 100, bounds, { gap }), null);
+
+  // 2x2|1x1 horizontal refactor at gap=18 preserves every tile's pixel rect within 1.5px (zero visible jump!)
+  const before = new Map(computeTreeRects(tpl.splitTree, bounds.x, bounds.y, bounds.w, bounds.h, gap).leaves.map((l) => [l.id, l]));
+  const hSeam = computeTreeRects(tpl.splitTree, bounds.x, bounds.y, bounds.w, bounds.h, gap).splitters.find((s) => s.dir === "column");
+  const plan = resolveSeamDrag(tpl.splitTree, hSeam.runId, hSeam.index, {
+    px: bounds.x + 120,
+    py: hSeam.y + gap / 2,
+    bounds,
+    gap,
+  });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.needsRefactor, true);
+  const after = new Map(computeTreeRects(plan.tree, bounds.x, bounds.y, bounds.w, bounds.h, gap).leaves.map((l) => [l.id, l]));
+  for (const [id, b] of before) {
+    const a = after.get(id);
+    assert.ok(Math.abs(a.x - b.x) <= 1.5, `${id}.x drifted ${a.x} vs ${b.x}`);
+    assert.ok(Math.abs(a.w - b.w) <= 1.5, `${id}.w drifted ${a.w} vs ${b.w}`);
+    assert.ok(Math.abs(a.y - b.y) <= 1.5, `${id}.y drifted ${a.y} vs ${b.y}`);
+    assert.ok(Math.abs(a.h - b.h) <= 1.5, `${id}.h drifted ${a.h} vs ${b.h}`);
+  }
+
+  // 2-decimal weight precision keeps 4096px 4K relayout drift < 0.1px, and snapBorderDrag honors ignore list
+  const bounds4k = { x: 0, y: 0, w: 4096, h: 2160 };
+  const slots6 = ["s1", "s2", "s3", "s4", "s5", "s6"].map((k) => ({ key: k, spaceId: k, terminal: k }));
+  const grid3x2 = buildSplitTreeFromSlots(slots6, { density: "3x2" });
+  const c0 = findBorderIntersections(grid3x2, bounds4k, { gap: 8 })[0];
+  assert.equal(c0.vSeams.length, 2);
+  const [vTop, vBot] = c0.vSeams;
+  // Without ignore, vTop snaps to vBot's old position; with ignore=[vBot], it does NOT self-snap!
+  const selfSnap = snapBorderDrag(grid3x2, vTop.runId, vTop.index, c0.x + 3, { bounds: bounds4k, gap: 8, snapPx: 14 });
+  assert.equal(selfSnap.snapped, true);
+  const noSelfSnap = snapBorderDrag(grid3x2, vTop.runId, vTop.index, c0.x + 3, {
+    bounds: bounds4k,
+    gap: 8,
+    snapPx: 14,
+    ignore: [vBot],
+  });
+  assert.equal(noSelfSnap.snapped, false);
+
+  // Garrett #3671 catches: snapPx=NaN never snaps; snap respects minRatio clamp; nested corner runSpanPx accounts for ancestor gaps
+  const nanSnap = snapBorderDrag(grid3x2, vTop.runId, vTop.index, c0.x + 3, { bounds: bounds4k, gap: 8, snapPx: Number.NaN });
+  assert.equal(nanSnap.snapped, false);
+
+  // Nested 2x2|1x1 at gap=18: left column's inner row usable width must subtract both outer and inner 18px gaps
+  const tplCross = findBorderIntersections(tpl.splitTree, bounds, { gap: 18 }).find((c) => c.kind === "cross");
+  assert.ok(tplCross);
+  const tplCornerRes = resolveCornerDrag(tpl.splitTree, tplCross, { bounds, gap: 18 });
+  assert.equal(tplCornerRes.ok, true);
+  const expectedLeftUsableW = (bounds.w - 18) * 0.66 - 18;
+  assert.ok(Math.abs(tplCornerRes.vHandles[0].runSpanPx - expectedLeftUsableW) <= 1.0);
+});
+
+test("Tile views: bad entries never reach the layout, and a view survives upkeep until a terminal is asked for", () => {
+  assert.deepEqual(normalizeTileViews(undefined), []);
+  assert.deepEqual(normalizeTileViews({ id: "x" }), []);
+  const views = normalizeTileViews([
+    { id: "board", label: "Board", mod: "my-board" },
+    { id: "board", label: "Twice", mod: "other" },
+    { id: "self", label: "Self", mod: "space-wall" },
+    { id: "path", label: "Path", mod: "../evil" },
+    { id: "", mod: "x" },
+    null,
+    { id: "plain", mod: "plain-mod" },
+  ]);
+  assert.deepEqual(views, [
+    { id: "board", label: "Board", mod: "my-board" },
+    { id: "plain", label: "plain", mod: "plain-mod" },
+  ]);
+
+  const spacesList = [
+    { id: "a", name: "alpha", machine: null, tabs: [{ id: "ta" }, { id: "tb" }] },
+    { id: "b", name: "beta", machine: null, tabs: [{ id: "tc" }] },
+  ];
+  const paneList = [
+    { pane: "p1", tab: "ta", terminal: "t1" },
+    { pane: "p2", tab: "tb", terminal: "t2" },
+    { pane: "p3", tab: "tc", terminal: "t3" },
+  ];
+  const base = buildSpaceSlots(spacesList, paneList, [], { filter: "all", mergeByName: true });
+  const idx = base.findIndex((s) => s.spaceId === "a");
+  const on = setSlotView(base, idx, "board");
+  assert.equal(slotViewOf(on[idx], views).mod, "my-board");
+  assert.equal(slotViewOf(base[idx], views), null);
+  // Upkeep keeps it, for every kind of tile
+  const kept = reconcileSlots(on, spacesList, paneList, [], { mergeByName: true });
+  assert.equal(kept.find((s) => s.spaceId === "a").view, "board");
+  for (const extra of [{ perTerminal: true, key: "term:t1" }, { isolated: true, key: "space:a" }]) {
+    const one = [{ spaceId: "a", spaceIds: ["a"], name: "alpha", terminal: "t1", view: "board", ...extra }];
+    assert.equal(reconcileSlots(one, spacesList, paneList, [], { mergeByName: true })[0].view, "board");
+  }
+  const byTerm = reconcileSlots([{ spaceId: "a", terminal: "t1", view: "board" }], spacesList, paneList, [], { perTerminal: true });
+  assert.equal(byTerm[0].view, "board");
+  assert.equal("view" in reconcileSlots(base, spacesList, paneList, [], { mergeByName: true })[0], false);
+  // Asking for a terminal shows it, even the one already behind the view
+  assert.equal("view" in switchCardTerminal(on, idx, on[idx].terminal)[idx], false);
+  assert.equal("view" in switchCardTerminal(on, idx, "t2")[idx], false);
+  const visit = buildVisitState({ slots: on, splitTree: null }, { ...base[idx] });
+  assert.equal("view" in visit.slots[idx], false);
+  assert.equal(visit.visitReturnTo.slots[idx].view, "board");
+  // Nobody publishes it any more: terminal. Empty tiles never hold one.
+  assert.equal(slotViewOf(on[idx], []), null);
+  assert.equal(setSlotView([{ key: "empty:1", empty: true }], 0, "board")[0].view, undefined);
+  assert.equal(setSlotView(on, idx, "board"), on);
 });

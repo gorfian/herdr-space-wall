@@ -124,9 +124,14 @@ export function wallLabels(terminals) {
     const name = clean(t.labels?.["space-wall.name"], 40);
     const info = clean(t.labels?.["space-wall.info"], 100);
     const avatar = clean(t.labels?.["space-wall.avatar"], 80);
-    if (t.address && (name || info || avatar)) {
+    const rawLead = clean(t.labels?.["space-wall.lead"], 40);
+    const lead = rawLead && !["0", "false", "no", "off"].includes(rawLead.toLowerCase())
+      ? (rawLead.toLowerCase().startsWith("lock") ? "locked" : "fluid")
+      : "";
+    if (t.address && (name || info || avatar || lead)) {
       const entry = { name, info };
       if (avatar) entry.avatar = avatar;
+      if (lead) entry.lead = lead;
       labels.set(t.address, entry);
     }
   }
@@ -489,9 +494,9 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
       }
     }
     const live = [];
-    for (const { terminal } of slots) {
+    for (const { terminal, view } of slots) {
       if (!byAddress.has(terminal)) continue;
-      live.push(terminalSlot(byAddress.get(terminal), terminal));
+      live.push(withView(terminalSlot(byAddress.get(terminal), terminal), view));
       byAddress.delete(terminal);
     }
     return live;
@@ -533,14 +538,14 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
       if (!liveTerm) continue;
       seenKeys.add(isoKey);
       seenTerms.add(liveTerm);
-      result.push({
+      result.push(withView({
         key: isoKey,
         name: sp.name,
         spaceId: sp.id,
         spaceIds: [sp.id],
         terminal: liveTerm,
         isolated: true,
-      });
+      }, slot.view));
       continue;
     }
     if (slot?.perTerminal && slot.terminal) {
@@ -550,14 +555,14 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
       const liveItem = items.find((i) => i.terminal === slot.terminal);
       if (!grp || !liveItem) continue;
       seenTerms.add(slot.terminal);
-      result.push({
+      result.push(withView({
         key: `term:${slot.terminal}`,
         name: grp.name,
         spaceId: liveItem.spaceId ?? grp.spaceIds[0],
         spaceIds: grp.spaceIds,
         terminal: slot.terminal,
         perTerminal: true,
-      });
+      }, slot.view));
       continue;
     }
 
@@ -586,9 +591,43 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
       nextSlot.name = grp.name;
       nextSlot.spaceIds = effectiveIds;
     }
-    result.push(nextSlot);
+    result.push(withView(nextSlot, slot.view));
   }
   return result;
+}
+
+const withView = (slot, view) => (typeof view === "string" && view ? { ...slot, view } : slot);
+
+/**
+ * View tabs other mods offer for tiles: `[{ id, label, mod }]`, published as `space-wall.tile_views`.
+ * Anything malformed is dropped, so a bad entry never reaches the layout. None published = no view tabs.
+ */
+export function normalizeTileViews(raw, { selfMod = "space-wall", max = 4 } = {}) {
+  const out = [];
+  for (const v of Array.isArray(raw) ? raw : []) {
+    const id = typeof v?.id === "string" ? v.id.trim() : "";
+    const mod = typeof v?.mod === "string" ? v.mod.trim() : "";
+    if (!id || !/^[\w-]+$/.test(mod) || mod === selfMod || out.some((x) => x.id === id)) continue;
+    const label = (typeof v.label === "string" && v.label.trim()) || id;
+    out.push({ id, label: [...label].slice(0, 16).join(""), mod });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** The view a tile shows in place of its terminal, or null. A view nobody publishes any more falls back to the terminal. */
+export function slotViewOf(slot, views) {
+  if (!slot?.view || slot.empty || !slot.terminal) return null;
+  return (views ?? []).find((v) => v.id === slot.view) ?? null;
+}
+
+/** Show a view in a tile (`viewId`), or its terminal again (null). */
+export function setSlotView(slots, slotIndex, viewId = null) {
+  const idx = Number(slotIndex);
+  const slot = Number.isInteger(idx) ? slots[idx] : null;
+  if (!slot || slot.empty || (slot.view ?? null) === (viewId || null)) return slots;
+  const { view: _old, ...rest } = slot;
+  return slots.map((s, i) => (i === idx ? withView(rest, viewId) : s));
 }
 
 /**
@@ -758,8 +797,10 @@ export function cycleAttention(list, currentTerminal) {
 export function switchCardTerminal(slots, slotIndex, newTerminal) {
   const idx = Number(slotIndex);
   if (!newTerminal || !Number.isInteger(idx) || idx < 0 || idx >= slots.length) return slots;
-  if (slots[idx].terminal === newTerminal) return slots;
-  return slots.map((s, i) => (i === idx ? { ...s, terminal: newTerminal } : s));
+  // Asking for a terminal always shows it, so a view in that tile steps aside.
+  const plain = setSlotView(slots, idx, null);
+  if (plain[idx].terminal === newTerminal) return plain;
+  return plain.map((s, i) => (i === idx ? { ...s, terminal: newTerminal } : s));
 }
 
 /** Remove one tile from the wall (always keeps at least 1 tile). */
@@ -1009,16 +1050,20 @@ export function findLeafBySlotKey(node, slotKey) {
   return null;
 }
 
+function roundWeight(v) {
+  return Math.round(v * 100) / 100;
+}
+
 function normalizeRunWeights(run) {
   const n = run.children.length;
   if (!n) return;
   const total = run.children.reduce((acc, ch) => acc + (ch.weight > 0 ? ch.weight : 0), 0);
   let acc = 0;
   for (let i = 0; i < n; i++) {
-    let v = total <= 0 ? Math.round(SPLIT_UNIT / n) : Math.round((run.children[i].weight / total) * SPLIT_UNIT);
-    if (i === n - 1) v = SPLIT_UNIT - acc;
+    let v = total <= 0 ? roundWeight(SPLIT_UNIT / n) : roundWeight((run.children[i].weight / total) * SPLIT_UNIT);
+    if (i === n - 1) v = roundWeight(SPLIT_UNIT - acc);
     run.children[i].weight = Math.max(1, v);
-    acc += run.children[i].weight;
+    acc = roundWeight(acc + run.children[i].weight);
   }
 }
 
@@ -1279,7 +1324,16 @@ export function insertLeafAtSeam(tree, runId, index, newSlotKey) {
   };
 }
 
-/** Append a new leaf onto the outer edge (`right` or `bottom`) of the entire wall tree. */
+function spanCountAlong(node, wantDir) {
+  if (!node) return 1;
+  if (node.kind === "leaf") return 1;
+  if (node.dir === wantDir) {
+    return (node.children ?? []).reduce((sum, ch) => sum + spanCountAlong(ch, wantDir), 0) || 1;
+  }
+  return Math.max(1, ...(node.children ?? []).map((ch) => spanCountAlong(ch, wantDir)));
+}
+
+/** Append a new leaf onto the outer edge (`left`, `right`, `top`, or `bottom`) of the entire wall tree. */
 export function insertLeafAtOuterEdge(tree, side, newSlotKey) {
   if (side !== "right" && side !== "bottom" && side !== "left" && side !== "top") {
     return { ok: false, reason: "side" };
@@ -1300,8 +1354,10 @@ export function insertLeafAtOuterEdge(tree, side, newSlotKey) {
     next = normalizeSplitTree(collapseSplitTree(copy));
   } else {
     const runId = nextSplitId(copy, "r");
-    const leaf = makeSplitLeaf(newSlotKey, 350, leafId);
-    const existing = { ...copy, weight: 650 };
+    const existingSpan = spanCountAlong(copy, wantDir);
+    const leafShare = Math.max(1, Math.round(SPLIT_UNIT / (existingSpan + 1)));
+    const leaf = makeSplitLeaf(newSlotKey, leafShare, leafId);
+    const existing = { ...copy, weight: Math.max(1, SPLIT_UNIT - leafShare) };
     next = normalizeSplitTree(collapseSplitTree(makeSplitRun(wantDir, before ? [leaf, existing] : [existing, leaf], SPLIT_UNIT, runId)));
   }
   if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
@@ -1452,10 +1508,13 @@ export function reconcileSplitTree(tree, slots, { density = "auto", size = null 
 /**
  * Compute exact 2D bounding rectangles for all leaves and internal splitters
  * in an arbitrary nested H/V split tree.
+ * When `gap > 0`, reserves `gap` px per internal seam so returned leaf & splitter
+ * coordinates match Herdr's fixed-pixel seam layout without cumulative drift.
  */
-export function computeTreeRects(tree, x = 0, y = 0, w = 1, h = 1) {
+export function computeTreeRects(tree, x = 0, y = 0, w = 1, h = 1, gap = 0) {
   const leaves = [];
   const splitters = [];
+  const g = Math.max(0, Number(gap) || 0);
   const walk = (n, rx, ry, rw, rh) => {
     if (!n) return;
     if (n.kind === "leaf") {
@@ -1465,46 +1524,54 @@ export function computeTreeRects(tree, x = 0, y = 0, w = 1, h = 1) {
     const ch = n.children ?? [];
     if (!ch.length) return;
     const total = ch.reduce((acc, c) => acc + (c.weight > 0 ? c.weight : 1), 0) || 1;
+    const totalGap = g * Math.max(0, ch.length - 1);
+    const usableW = Math.max(0, rw - totalGap);
+    const usableH = Math.max(0, rh - totalGap);
     let offset = 0;
+    let usedUsable = 0;
     for (let i = 0; i < ch.length; i++) {
       const cw = ch[i].weight > 0 ? ch[i].weight : 1;
       const frac = cw / total;
       if (n.dir === "row") {
-        const segW = i === ch.length - 1 ? rw - offset : rw * frac;
+        const segW = i === ch.length - 1 ? Math.max(0, usableW - usedUsable) : usableW * frac;
         walk(ch[i], rx + offset, ry, segW, rh);
+        usedUsable += segW;
+        offset += segW;
         if (i < ch.length - 1) {
           splitters.push({
             runId: n.id,
             dir: "row",
             index: i,
-            x: rx + offset + segW,
+            x: rx + offset,
             y: ry,
-            w: 0,
+            w: g,
             h: rh,
             aWeight: cw,
             bWeight: ch[i + 1].weight > 0 ? ch[i + 1].weight : 1,
             totalWeight: total,
           });
+          offset += g;
         }
-        offset += segW;
       } else {
-        const segH = i === ch.length - 1 ? rh - offset : rh * frac;
+        const segH = i === ch.length - 1 ? Math.max(0, usableH - usedUsable) : usableH * frac;
         walk(ch[i], rx, ry + offset, rw, segH);
+        usedUsable += segH;
+        offset += segH;
         if (i < ch.length - 1) {
           splitters.push({
             runId: n.id,
             dir: "column",
             index: i,
             x: rx,
-            y: ry + offset + segH,
+            y: ry + offset,
             w: rw,
-            h: 0,
+            h: g,
             aWeight: cw,
             bWeight: ch[i + 1].weight > 0 ? ch[i + 1].weight : 1,
             totalWeight: total,
           });
+          offset += g;
         }
-        offset += segH;
       }
     }
   };
@@ -1563,6 +1630,7 @@ export function pickOuterPlusHostSeams(tree) {
  */
 export function hitTestTileDrop(tree, px, py, bounds, fromLeafId = null) {
   if (!tree || !bounds || bounds.w <= 0 || bounds.h <= 0) return null;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
   if (px < bounds.x || px > bounds.x + bounds.w || py < bounds.y || py > bounds.y + bounds.h) {
     return null;
   }
@@ -1585,6 +1653,932 @@ export function hitTestTileDrop(tree, px, py, bounds, fromLeafId = null) {
     else zone = "bottom";
   }
   return { leafId: hit.id, slotKey: hit.slotKey, zone };
+}
+
+/** Move `fromLeafId` onto the outer edge (`left` | `right` | `top` | `bottom`) of the entire wall tree. */
+export function moveLeafToOuterEdge(tree, fromLeafId, side) {
+  if (!["left", "right", "top", "bottom"].includes(side)) return { ok: false, reason: "side" };
+  if (!tree || !fromLeafId) return { ok: false, reason: "missing" };
+  const copy = cloneSplitTree(tree);
+  const srcHit = findSplitNode(copy, fromLeafId);
+  if (!srcHit || srcHit.node.kind !== "leaf") return { ok: false, reason: "missing" };
+  if (!srcHit.parent) return { ok: false, reason: "single" };
+  const movedLeaf = srcHit.node;
+  srcHit.parent.children.splice(srcHit.index, 1);
+  const detached = collapseSplitTree(copy);
+  if (!detached) return { ok: false, reason: "single" };
+  const wantDir = side === "left" || side === "right" ? "row" : "column";
+  const before = side === "left" || side === "top";
+  let next;
+  if (detached.kind === "run" && detached.dir === wantDir) {
+    const share = Math.max(1, Math.round(SPLIT_UNIT / (detached.children.length + 1)));
+    const leaf = { ...movedLeaf, weight: share };
+    if (before) detached.children.unshift(leaf);
+    else detached.children.push(leaf);
+    next = normalizeSplitTree(collapseSplitTree(detached));
+  } else {
+    const runId = nextSplitId(detached, "r");
+    const existingSpan = spanCountAlong(detached, wantDir);
+    const leafShare = Math.max(1, Math.round(SPLIT_UNIT / (existingSpan + 1)));
+    const leaf = { ...movedLeaf, weight: leafShare };
+    const existing = { ...detached, weight: Math.max(1, SPLIT_UNIT - leafShare) };
+    next = normalizeSplitTree(collapseSplitTree(makeSplitRun(wantDir, before ? [leaf, existing] : [existing, leaf], SPLIT_UNIT, runId)));
+  }
+  if (splitTreeDepth(next) > MAX_SPLIT_DEPTH) return { ok: false, reason: "depth" };
+  return { ok: true, tree: next };
+}
+
+/**
+ * Unified Visual Studio / Windows 11 Snap hit-tester for both:
+ * - Floating `+ New Space` placeholder drag (`fromLeafId: null`, `allowSwap: false`): splits any hovered tile L/R/T/B or the whole canvas L/R/T/B.
+ * - Existing space title-bar drag (`fromLeafId`, `allowSwap: true`): swaps on tile center, splits any tile L/R/T/B, or splits the whole canvas L/R/T/B.
+ *
+ * Pre-simulates the drop so `ok`/`reason` reflect real depth & tile limits and `rect` matches
+ * the exact landing area in `bounds` coordinates (accounting for `gap`).
+ * Returns `null` when `(px, py)` is outside `bounds` (off-canvas cancels the drag).
+ */
+export function hitTestDockDrop(
+  tree,
+  px,
+  py,
+  bounds,
+  { fromLeafId = null, allowSwap = undefined, gap = 0, outerEdgePx = 28 } = {},
+) {
+  if (!tree || !bounds || bounds.w <= 0 || bounds.h <= 0) return null;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  if (px < bounds.x || px > bounds.x + bounds.w || py < bounds.y || py > bounds.y + bounds.h) {
+    return null;
+  }
+
+  const swapAllowed = allowSwap !== undefined ? Boolean(allowSwap) : Boolean(fromLeafId);
+  const g = Math.max(0, Number(gap) || 0);
+  const PREVIEW_KEY = "__dock_preview__";
+
+  const landingRectFor = (simTree, targetIdOrKey, byLeafId) => {
+    const { leaves: simLeaves } = computeTreeRects(simTree, bounds.x, bounds.y, bounds.w, bounds.h, g);
+    const found = byLeafId
+      ? simLeaves.find((l) => l.id === targetIdOrKey)
+      : simLeaves.find((l) => l.slotKey === targetIdOrKey);
+    return found ? { x: found.x, y: found.y, w: found.w, h: found.h } : null;
+  };
+
+  const edgePx = Math.max(12, Math.min(outerEdgePx, bounds.w * 0.08, bounds.h * 0.08));
+  const cLeft = px - bounds.x;
+  const cRight = bounds.x + bounds.w - px;
+  const cTop = py - bounds.y;
+  const cBottom = bounds.y + bounds.h - py;
+  const minCanvas = Math.min(cLeft, cRight, cTop, cBottom);
+  if (minCanvas <= edgePx) {
+    let side = "right";
+    if (minCanvas === cLeft) side = "left";
+    else if (minCanvas === cRight) side = "right";
+    else if (minCanvas === cTop) side = "top";
+    else side = "bottom";
+
+    const sim = fromLeafId
+      ? moveLeafToOuterEdge(tree, fromLeafId, side)
+      : insertLeafAtOuterEdge(tree, side, PREVIEW_KEY);
+
+    const stripW = Math.round(bounds.w * 0.28);
+    const stripH = Math.round(bounds.h * 0.28);
+    const fallbackRect =
+      side === "left"
+        ? { x: bounds.x, y: bounds.y, w: stripW, h: bounds.h }
+        : side === "right"
+          ? { x: bounds.x + bounds.w - stripW, y: bounds.y, w: stripW, h: bounds.h }
+          : side === "top"
+            ? { x: bounds.x, y: bounds.y, w: bounds.w, h: stripH }
+            : { x: bounds.x, y: bounds.y + bounds.h - stripH, w: bounds.w, h: stripH };
+
+    const rect = sim.ok
+      ? (landingRectFor(sim.tree, fromLeafId ? fromLeafId : PREVIEW_KEY, Boolean(fromLeafId)) ?? fallbackRect)
+      : fallbackRect;
+
+    return {
+      kind: "canvas",
+      side,
+      leafId: "",
+      slotKey: "",
+      zone: `canvas-${side}`,
+      rect,
+      previewRect: rect,
+      ok: Boolean(sim.ok),
+      reason: sim.ok ? "" : String(sim.reason || "invalid"),
+    };
+  }
+
+  const { leaves } = computeTreeRects(tree, bounds.x, bounds.y, bounds.w, bounds.h, g);
+  const hit =
+    leaves.find((l) => px >= l.x && px <= l.x + l.w && py >= l.y && py <= l.y + l.h) ??
+    leaves.reduce((best, l) => {
+      const cx = Math.max(l.x, Math.min(l.x + l.w, px));
+      const cy = Math.max(l.y, Math.min(l.y + l.h, py));
+      const d = Math.hypot(px - cx, py - cy);
+      return !best || d < best.d ? { d, l } : best;
+    }, null)?.l;
+  if (!hit) return null;
+
+  if (fromLeafId && hit.id === fromLeafId) {
+    return {
+      kind: "self",
+      side: null,
+      leafId: hit.id,
+      slotKey: hit.slotKey,
+      zone: "self",
+      rect: null,
+      previewRect: null,
+      ok: false,
+      reason: "self",
+    };
+  }
+
+  const rx = hit.w > 0 ? (px - hit.x) / hit.w : 0.5;
+  const ry = hit.h > 0 ? (py - hit.y) / hit.h : 0.5;
+  const dLeft = rx;
+  const dRight = 1 - rx;
+  const dTop = ry;
+  const dBottom = 1 - ry;
+  const minEdge = Math.min(dLeft, dRight, dTop, dBottom);
+
+  if (swapAllowed && minEdge >= 0.26) {
+    const rect = { x: hit.x, y: hit.y, w: hit.w, h: hit.h };
+    return {
+      kind: "tile",
+      side: null,
+      leafId: hit.id,
+      slotKey: hit.slotKey,
+      zone: "swap",
+      rect,
+      previewRect: rect,
+      ok: true,
+      reason: "",
+    };
+  }
+
+  let side = "right";
+  if (minEdge === dLeft) side = "left";
+  else if (minEdge === dRight) side = "right";
+  else if (minEdge === dTop) side = "top";
+  else side = "bottom";
+
+  const sim = fromLeafId
+    ? moveLeafInTree(tree, fromLeafId, hit.id, side)
+    : insertLeafInTree(tree, hit.id, side, PREVIEW_KEY);
+
+  const fallbackRect =
+    side === "left"
+      ? { x: hit.x, y: hit.y, w: hit.w / 2, h: hit.h }
+      : side === "right"
+        ? { x: hit.x + hit.w / 2, y: hit.y, w: hit.w / 2, h: hit.h }
+        : side === "top"
+          ? { x: hit.x, y: hit.y, w: hit.w, h: hit.h / 2 }
+          : { x: hit.x, y: hit.y + hit.h / 2, w: hit.w, h: hit.h / 2 };
+
+  const rect = sim.ok
+    ? (landingRectFor(sim.tree, fromLeafId ? fromLeafId : PREVIEW_KEY, Boolean(fromLeafId)) ?? fallbackRect)
+    : fallbackRect;
+
+  return {
+    kind: "tile",
+    side,
+    leafId: hit.id,
+    slotKey: hit.slotKey,
+    zone: side,
+    rect,
+    previewRect: rect,
+    ok: Boolean(sim.ok),
+    reason: sim.ok ? "" : String(sim.reason || "invalid"),
+  };
+}
+
+/**
+ * Recursively factor a guillotine partition of axis-aligned items `{ x, y, w, h, node }`
+ * inside `bounds` into a valid `row`/`column` split tree while preserving leaf IDs.
+ * Returns `null` if the partition is non-guillotine (e.g. a pinwheel).
+ */
+function factorRectsToTree(items, bounds, allocRunId, preferredAxis = null) {
+  const EPS = 1.8;
+  if (!items.length) return null;
+  if (items.length === 1) {
+    return { ...items[0].node, weight: SPLIT_UNIT };
+  }
+
+  const tryAxis = (axis) => {
+    const isRow = axis === "row";
+    const start = isRow ? bounds.x : bounds.y;
+    const span = isRow ? bounds.w : bounds.h;
+    const end = start + span;
+    const rawCoords = [];
+    for (const it of items) {
+      const c = isRow ? it.x + it.w : it.y + it.h;
+      if (c > start + EPS && c < end - EPS) rawCoords.push(c);
+    }
+    rawCoords.sort((a, b) => a - b);
+    const cuts = [];
+    for (const c of rawCoords) {
+      if (cuts.length && Math.abs(c - cuts[cuts.length - 1]) <= EPS) continue;
+      const straddles = items.some((it) => {
+        const a0 = isRow ? it.x : it.y;
+        const a1 = isRow ? it.x + it.w : it.y + it.h;
+        return a0 < c - EPS && a1 > c + EPS;
+      });
+      if (!straddles) cuts.push(c);
+    }
+    if (!cuts.length) return null;
+
+    const edges = [start, ...cuts, end];
+    const children = [];
+    for (let i = 0; i < edges.length - 1; i++) {
+      const s0 = edges[i];
+      const s1 = edges[i + 1];
+      const segSpan = s1 - s0;
+      const slice = items.filter((it) => {
+        const mid = isRow ? it.x + it.w / 2 : it.y + it.h / 2;
+        return mid >= s0 - EPS && mid <= s1 + EPS;
+      });
+      if (!slice.length) return null;
+      const subBounds = isRow
+        ? { x: s0, y: bounds.y, w: segSpan, h: bounds.h }
+        : { x: bounds.x, y: s0, w: bounds.w, h: segSpan };
+      const subNode = factorRectsToTree(slice, subBounds, allocRunId, null);
+      if (!subNode) return null;
+      subNode.weight = Math.max(1, Math.round((segSpan / Math.max(1, span)) * SPLIT_UNIT));
+      children.push(subNode);
+    }
+    return makeSplitRun(axis, children, SPLIT_UNIT, allocRunId());
+  };
+
+  const axes = preferredAxis === "row" ? ["row", "column"] : preferredAxis === "column" ? ["column", "row"] : ["row", "column"];
+  for (const ax of axes) {
+    const built = tryAxis(ax);
+    if (built) return built;
+  }
+  return null;
+}
+
+function rectsMatchWithin(leavesA, leavesB, tol = 2.5) {
+  if (leavesA.length !== leavesB.length) return false;
+  const byId = new Map(leavesB.map((l) => [l.id, l]));
+  for (const a of leavesA) {
+    const b = byId.get(a.id);
+    if (!b || b.slotKey !== a.slotKey) return false;
+    if (
+      Math.abs(a.x - b.x) > tol ||
+      Math.abs(a.y - b.y) > tol ||
+      Math.abs(a.w - b.w) > tol ||
+      Math.abs(a.h - b.h) > tol
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function runSpanUnitsFor(tree, runId, dir) {
+  const { leaves } = computeTreeRects(tree, 0, 0, SPLIT_UNIT, SPLIT_UNIT);
+  const hit = findSplitNode(tree, runId);
+  if (!hit || hit.node.kind !== "run") return SPLIT_UNIT;
+  const ids = new Set(listTreeLeaves(hit.node).map((l) => l.id));
+  const boxes = leaves.filter((b) => ids.has(b.id));
+  if (!boxes.length) return SPLIT_UNIT;
+  if (dir === "row") {
+    return Math.max(1, Math.max(...boxes.map((b) => b.x + b.w)) - Math.min(...boxes.map((b) => b.x)));
+  }
+  return Math.max(1, Math.max(...boxes.map((b) => b.y + b.h)) - Math.min(...boxes.map((b) => b.y)));
+}
+
+/**
+ * Symmetric local-first geometry planner for seam dragging.
+ *
+ * Given a hovered/dragged seam `(runId, index)` and normalized pointer position along the seam's
+ * cross axis (`pointerCrossFrac` in `[0, 1]`):
+ * - Computes the minimal valid sub-box containing the local tile pair under the pointer.
+ * - If staggered T-junctions prevent moving just that pair independently, automatically expands
+ *   to include adjacent collinear tiles until a clean guillotine boundary closes.
+ * - Losslessly refactors the split tree (exact rectangle-set equality before any drag delta) so
+ *   horizontal and vertical splitters behave symmetrically.
+ * - With `fullChain: true` (e.g. Shift+drag), starts from the entire contiguous collinear seam.
+ */
+export function findLocalResizePlan(
+  tree,
+  runId,
+  index,
+  pointerCrossFrac = 0.5,
+  { fullChain = false, idPrefix = "space-wall" } = {},
+) {
+  if (!tree || tree.kind !== "run") return { ok: false, reason: "missing" };
+  const EPS = 1.8;
+  const { leaves, splitters } = computeTreeRects(tree, 0, 0, SPLIT_UNIT, SPLIT_UNIT);
+  const seam = splitters.find((s) => s.runId === runId && s.index === index);
+  if (!seam) return { ok: false, reason: "missing" };
+
+  const dir = seam.dir === "row" ? "row" : "column";
+  const isRow = dir === "row";
+  const seamMain = isRow ? seam.x : seam.y;
+  const seamCross0 = isRow ? seam.y : seam.x;
+  const seamCross1 = isRow ? seam.y + seam.h : seam.x + seam.w;
+  const clampedFrac = Math.max(0, Math.min(1, Number.isFinite(Number(pointerCrossFrac)) ? Number(pointerCrossFrac) : 0.5));
+  const pCross = seamCross0 + clampedFrac * (seamCross1 - seamCross0);
+
+  const m0 = (r) => (isRow ? r.x : r.y);
+  const m1 = (r) => (isRow ? r.x + r.w : r.y + r.h);
+  const c0 = (r) => (isRow ? r.y : r.x);
+  const c1 = (r) => (isRow ? r.y + r.h : r.x + r.w);
+  const nodeIdOf = (n) => (n.kind === "run" ? `${idPrefix}-run-${n.id}` : `${idPrefix}-leaf-${n.id}`);
+
+  const origHit = findSplitNode(tree, runId);
+  if (!origHit || origHit.node.kind !== "run") return { ok: false, reason: "missing" };
+  const origA = origHit.node.children[index];
+  const origB = origHit.node.children[index + 1];
+  if (!origA || !origB) return { ok: false, reason: "index" };
+
+  const fallbackPlan = () => ({
+    ok: true,
+    dir,
+    segment: { dir, coord: seamMain, crossStart: seamCross0, crossEnd: seamCross1 },
+    seamCrossStart: seamCross0,
+    seamCrossEnd: seamCross1,
+    coupledLeafIds: [...listTreeLeaves(origA).map((l) => l.id), ...listTreeLeaves(origB).map((l) => l.id)],
+    isLocalSubsegment: false,
+    needsRefactor: false,
+    refactoredTree: cloneSplitTree(tree),
+    targetRunId: runId,
+    targetIndex: index,
+    targetANodeId: nodeIdOf(origA),
+    targetBNodeId: nodeIdOf(origB),
+    startA: origA.weight,
+    startB: origB.weight,
+    runSpanUnits: runSpanUnitsFor(tree, runId, dir),
+  });
+
+  // Collect all leaves immediately bordering the collinear line main = seamMain
+  const sideAAll = leaves.filter((r) => Math.abs(m1(r) - seamMain) <= EPS);
+  const sideBAll = leaves.filter((r) => Math.abs(m0(r) - seamMain) <= EPS);
+
+  const pickCovering = (arr) =>
+    arr.find((r) => pCross >= c0(r) - EPS && pCross <= c1(r) + EPS) ??
+    arr.reduce((best, r) => {
+      const d = pCross < c0(r) ? c0(r) - pCross : pCross > c1(r) ? pCross - c1(r) : 0;
+      return !best || d < best.d ? { d, r } : best;
+    }, null)?.r ??
+    null;
+
+  const seedA = pickCovering(sideAAll);
+  const seedB = pickCovering(sideBAll);
+  if (!seedA || !seedB) return fallbackPlan();
+
+  const inBox = new Set();
+  if (fullChain) {
+    // Expand across contiguous collinear tiles along main = seamMain starting from [seedA, seedB]
+    let span0 = Math.min(c0(seedA), c0(seedB));
+    let span1 = Math.max(c1(seedA), c1(seedB));
+    inBox.add(seedA);
+    inBox.add(seedB);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const r of [...sideAAll, ...sideBAll]) {
+        if (inBox.has(r)) continue;
+        if (c0(r) <= span1 + EPS && c1(r) >= span0 - EPS) {
+          inBox.add(r);
+          span0 = Math.min(span0, c0(r));
+          span1 = Math.max(span1, c1(r));
+          grew = true;
+        }
+      }
+    }
+  } else {
+    inBox.add(seedA);
+    inBox.add(seedB);
+  }
+
+  // Iterative bounding-box closure: include any leaf intersecting the box's interior
+  // until no leaf straddles any of the 4 walls of [bm0, bm1] x [bc0, bc1].
+  let bm0 = Infinity;
+  let bm1 = -Infinity;
+  let bc0 = Infinity;
+  let bc1 = -Infinity;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    bm0 = Infinity;
+    bm1 = -Infinity;
+    bc0 = Infinity;
+    bc1 = -Infinity;
+    for (const r of inBox) {
+      if (m0(r) < bm0) bm0 = m0(r);
+      if (m1(r) > bm1) bm1 = m1(r);
+      if (c0(r) < bc0) bc0 = c0(r);
+      if (c1(r) > bc1) bc1 = c1(r);
+    }
+    for (const r of leaves) {
+      if (inBox.has(r)) continue;
+      const overlapsMain = m0(r) < bm1 - EPS && m1(r) > bm0 + EPS;
+      const overlapsCross = c0(r) < bc1 - EPS && c1(r) > bc0 + EPS;
+      if (overlapsMain && overlapsCross) {
+        inBox.add(r);
+        changed = true;
+      }
+    }
+  }
+
+  // Verify the cut line main = seamMain cleanly splits inBox (no leaf in inBox straddles seamMain)
+  for (const r of inBox) {
+    if (m0(r) < seamMain - EPS && m1(r) > seamMain + EPS) {
+      return fallbackPlan();
+    }
+  }
+
+  const groupA = [...inBox].filter((r) => m1(r) <= seamMain + EPS);
+  const groupB = [...inBox].filter((r) => m0(r) >= seamMain - EPS);
+  if (!groupA.length || !groupB.length) return fallbackPlan();
+
+  // Check if the original seam already isolates this exact leaf set (zero refactor needed!)
+  const origSetA = new Set(listTreeLeaves(origA).map((l) => l.id));
+  const origSetB = new Set(listTreeLeaves(origB).map((l) => l.id));
+  const sameAsOrig =
+    groupA.length === origSetA.size &&
+    groupB.length === origSetB.size &&
+    groupA.every((r) => origSetA.has(r.id)) &&
+    groupB.every((r) => origSetB.has(r.id));
+  if (sameAsOrig) {
+    return fallbackPlan();
+  }
+
+  // Build lossless refactored tree preserving all existing leaf IDs
+  const leafIds = new Set(leaves.map((l) => l.id));
+  let runSeq = 1;
+  const allocRunId = () => {
+    while (leafIds.has(`r${runSeq}`)) runSeq++;
+    return `r${runSeq++}`;
+  };
+
+  const toItem = (r) => ({ x: r.x, y: r.y, w: r.w, h: r.h, node: makeSplitLeaf(r.slotKey, SPLIT_UNIT, r.id) });
+  const boundsA = isRow
+    ? { x: bm0, y: bc0, w: seamMain - bm0, h: bc1 - bc0 }
+    : { x: bc0, y: bm0, w: bc1 - bc0, h: seamMain - bm0 };
+  const boundsB = isRow
+    ? { x: seamMain, y: bc0, w: bm1 - seamMain, h: bc1 - bc0 }
+    : { x: bc0, y: seamMain, w: bc1 - bc0, h: bm1 - seamMain };
+
+  const nodeA = factorRectsToTree(groupA.map(toItem), boundsA, allocRunId, isRow ? "column" : "row");
+  const nodeB = factorRectsToTree(groupB.map(toItem), boundsB, allocRunId, isRow ? "column" : "row");
+  if (!nodeA || !nodeB) return fallbackPlan();
+
+  const spanA = Math.max(1, seamMain - bm0);
+  const spanB = Math.max(1, bm1 - seamMain);
+  nodeA.weight = Math.max(1, Math.round((spanA / (spanA + spanB)) * SPLIT_UNIT));
+  nodeB.weight = Math.max(1, SPLIT_UNIT - nodeA.weight);
+
+  const macroRun = makeSplitRun(dir, [nodeA, nodeB], SPLIT_UNIT, allocRunId());
+  const macroItem = isRow
+    ? { x: bm0, y: bc0, w: bm1 - bm0, h: bc1 - bc0, node: macroRun }
+    : { x: bc0, y: bm0, w: bc1 - bc0, h: bm1 - bm0, node: macroRun };
+
+  const outsideItems = leaves.filter((r) => !inBox.has(r)).map(toItem);
+  const rawTree = factorRectsToTree(
+    [...outsideItems, macroItem],
+    { x: 0, y: 0, w: SPLIT_UNIT, h: SPLIT_UNIT },
+    allocRunId,
+    isRow ? "column" : "row",
+  );
+  if (!rawTree) return fallbackPlan();
+
+  const finalTree = normalizeSplitTree(collapseSplitTree(rawTree));
+  if (!finalTree || splitTreeDepth(finalTree) > MAX_SPLIT_DEPTH) return fallbackPlan();
+
+  const { leaves: finalLeaves, splitters: finalSplitters } = computeTreeRects(finalTree, 0, 0, SPLIT_UNIT, SPLIT_UNIT);
+  if (!rectsMatchWithin(leaves, finalLeaves, 2.8)) return fallbackPlan();
+
+  // Locate the exact splitter in finalTree matching (dir, seamMain, [bc0, bc1])
+  const matchedSeam = finalSplitters.find((s) => {
+    if (s.dir !== dir) return false;
+    const sm = isRow ? s.x : s.y;
+    const sc0 = isRow ? s.y : s.x;
+    const sc1 = isRow ? s.y + s.h : s.x + s.w;
+    return Math.abs(sm - seamMain) <= 2.8 && Math.abs(sc0 - bc0) <= 2.8 && Math.abs(sc1 - bc1) <= 2.8;
+  });
+  if (!matchedSeam) return fallbackPlan();
+
+  const finalHit = findSplitNode(finalTree, matchedSeam.runId);
+  if (!finalHit || finalHit.node.kind !== "run") return fallbackPlan();
+  const finalA = finalHit.node.children[matchedSeam.index];
+  const finalB = finalHit.node.children[matchedSeam.index + 1];
+  if (!finalA || !finalB) return fallbackPlan();
+
+  return {
+    ok: true,
+    dir,
+    segment: { dir, coord: seamMain, crossStart: bc0, crossEnd: bc1 },
+    seamCrossStart: seamCross0,
+    seamCrossEnd: seamCross1,
+    coupledLeafIds: [...inBox].map((r) => r.id),
+    isLocalSubsegment: bc1 - bc0 < seamCross1 - seamCross0 - EPS,
+    needsRefactor: true,
+    refactoredTree: finalTree,
+    targetRunId: matchedSeam.runId,
+    targetIndex: matchedSeam.index,
+    targetANodeId: nodeIdOf(finalA),
+    targetBNodeId: nodeIdOf(finalB),
+    startA: finalA.weight,
+    startB: finalB.weight,
+    runSpanUnits: runSpanUnitsFor(finalTree, matchedSeam.runId, dir),
+  };
+}
+
+function calibrateTreeWeightsFromPx(tree, pxLeafById) {
+  if (!tree || !pxLeafById || !pxLeafById.size) return tree;
+  const copy = cloneSplitTree(tree);
+  const boxOf = (n) => {
+    if (n.kind === "leaf") {
+      const r = pxLeafById.get(n.id);
+      return r ? { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h } : null;
+    }
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const ch of n.children ?? []) {
+      const b = boxOf(ch);
+      if (!b) continue;
+      if (b.x0 < x0) x0 = b.x0;
+      if (b.y0 < y0) y0 = b.y0;
+      if (b.x1 > x1) x1 = b.x1;
+      if (b.y1 > y1) y1 = b.y1;
+    }
+    return x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : null;
+  };
+  const walk = (n) => {
+    if (!n || n.kind !== "run") return;
+    const isRow = n.dir === "row";
+    const spans = n.children.map((ch) => {
+      const b = boxOf(ch);
+      return b ? Math.max(1, isRow ? b.x1 - b.x0 : b.y1 - b.y0) : 1;
+    });
+    const total = spans.reduce((acc, s) => acc + s, 0) || 1;
+    for (let i = 0; i < n.children.length; i++) {
+      n.children[i].weight = Math.max(1, roundWeight((spans[i] / total) * SPLIT_UNIT));
+      walk(n.children[i]);
+    }
+  };
+  walk(copy);
+  return normalizeSplitTree(copy);
+}
+
+/**
+ * Pixel-accurate seam drag resolver for `space-wall/main.js`.
+ *
+ * Maps window coordinates `(px, py)` inside `bounds` (accounting for fixed `gap` seams)
+ * to the minimal coupled boundary via `findLocalResizePlan`, returning:
+ * - `tree`: the losslessly refactored tree (or the exact same `tree` reference if no refactor is needed)
+ * - `runId`, `index`: the boundary to resize inside `tree`
+ * - `segments`: exact pixel rectangles `[{ x, y, w, h }]` in `bounds` coordinates to highlight while hovering/dragging
+ * - plus `targetANodeId`, `targetBNodeId`, `startA`, `startB`, `runSpanUnits`, `needsRefactor`, `coupledLeafIds`.
+ */
+export function resolveSeamDrag(
+  tree,
+  runId,
+  index,
+  { px = 0, py = 0, bounds = null, gap = 0, chain = false, idPrefix = "space-wall" } = {},
+) {
+  if (!tree || tree.kind !== "run") return { ok: false, reason: "missing" };
+  const b = bounds && bounds.w > 0 && bounds.h > 0 ? bounds : { x: 0, y: 0, w: SPLIT_UNIT, h: SPLIT_UNIT };
+  const g = Math.max(0, Number(gap) || 0);
+  const { leaves: origPxLeaves, splitters: pxSplitters } = computeTreeRects(tree, b.x, b.y, b.w, b.h, g);
+  const pxSeam = pxSplitters.find((s) => s.runId === runId && s.index === index);
+  if (!pxSeam) return { ok: false, reason: "missing" };
+
+  const isRow = pxSeam.dir === "row";
+  const crossStartPx = isRow ? pxSeam.y : pxSeam.x;
+  const crossSpanPx = Math.max(1, isRow ? pxSeam.h : pxSeam.w);
+  const ptrCrossPx = isRow ? py : px;
+  const pointerCrossFrac = Number.isFinite(ptrCrossPx)
+    ? Math.max(0, Math.min(1, (ptrCrossPx - crossStartPx) / crossSpanPx))
+    : 0.5;
+
+  const plan = findLocalResizePlan(tree, runId, index, pointerCrossFrac, {
+    fullChain: Boolean(chain),
+    idPrefix,
+  });
+  if (!plan.ok) return { ok: false, reason: plan.reason };
+
+  let resultTree = plan.needsRefactor ? plan.refactoredTree : tree;
+  if (plan.needsRefactor && g > 0) {
+    const pxById = new Map(origPxLeaves.map((l) => [l.id, l]));
+    resultTree = calibrateTreeWeightsFromPx(resultTree, pxById);
+  }
+
+  let startA = plan.startA;
+  let startB = plan.startB;
+  const finalHit = findSplitNode(resultTree, plan.targetRunId);
+  if (finalHit && finalHit.node.kind === "run") {
+    const fa = finalHit.node.children?.[plan.targetIndex];
+    const fb = finalHit.node.children?.[plan.targetIndex + 1];
+    if (fa && fb) {
+      startA = fa.weight;
+      startB = fb.weight;
+    }
+  }
+
+  const { splitters: outSplitters } = computeTreeRects(resultTree, b.x, b.y, b.w, b.h, g);
+  const outSeam = outSplitters.find((s) => s.runId === plan.targetRunId && s.index === plan.targetIndex);
+  const segRect = outSeam
+    ? { x: outSeam.x, y: outSeam.y, w: Math.max(g, outSeam.w), h: Math.max(g, outSeam.h) }
+    : { x: pxSeam.x, y: pxSeam.y, w: Math.max(g, pxSeam.w), h: Math.max(g, pxSeam.h) };
+
+  return {
+    ok: true,
+    dir: plan.dir,
+    tree: resultTree,
+    runId: plan.targetRunId,
+    index: plan.targetIndex,
+    needsRefactor: plan.needsRefactor,
+    isLocalSubsegment: plan.isLocalSubsegment,
+    coupledLeafIds: plan.coupledLeafIds,
+    targetANodeId: plan.targetANodeId,
+    targetBNodeId: plan.targetBNodeId,
+    startA,
+    startB,
+    runSpanUnits: runSpanUnitsFor(resultTree, plan.targetRunId, plan.dir),
+    segment: plan.segment,
+    segments: [segRect],
+  };
+}
+
+/**
+ * Magnetic border snapping: while dragging seam `(runId, index)` to `proposedMainPx` (center coordinate
+ * along the movement axis in `bounds` pixels), snap to any parallel border in neighboring columns/rows
+ * within `snapPx` pixels (unless `bypass` is true, e.g. Alt held).
+ *
+ * Returns `{ snapped, coordPx, deltaPx, snapTargetPx, guideSegments: [{ x, y, w, h }] }`.
+ */
+export function snapBorderDrag(
+  tree,
+  runId,
+  index,
+  proposedMainPx,
+  { bounds = null, gap = 0, snapPx = 14, bypass = false, ignore = null, minRatio = 0.12 } = {},
+) {
+  const b = bounds && bounds.w > 0 && bounds.h > 0 ? bounds : { x: 0, y: 0, w: SPLIT_UNIT, h: SPLIT_UNIT };
+  const g = Math.max(0, Number(gap) || 0);
+  const { leaves, splitters } = computeTreeRects(tree, b.x, b.y, b.w, b.h, g);
+  const cur = splitters.find((s) => s.runId === runId && s.index === index);
+  if (!cur || !Number.isFinite(proposedMainPx)) {
+    return { snapped: false, coordPx: proposedMainPx, deltaPx: 0, snapTargetPx: null, guideSegments: [] };
+  }
+  const isRow = cur.dir === "row";
+  const curCenter = isRow ? cur.x + cur.w / 2 : cur.y + cur.h / 2;
+  const curC0 = isRow ? cur.y : cur.x;
+  const curC1 = isRow ? cur.y + cur.h : cur.x + cur.w;
+
+  if (bypass || !Number.isFinite(snapPx) || snapPx <= 0) {
+    return {
+      snapped: false,
+      coordPx: proposedMainPx,
+      deltaPx: proposedMainPx - curCenter,
+      snapTargetPx: null,
+      guideSegments: [],
+    };
+  }
+
+  // Clampable pixel range for this border's sibling pair (prevents snapping past minRatio clamp)
+  let minAllowedPx = -Infinity;
+  let maxAllowedPx = Infinity;
+  const curHit = findSplitNode(tree, runId);
+  if (curHit && curHit.node.kind === "run") {
+    const aChild = curHit.node.children?.[index];
+    const bChild = curHit.node.children?.[index + 1];
+    if (aChild && bChild) {
+      const aIds = new Set(listTreeLeaves(aChild).map((l) => l.id));
+      const bIds = new Set(listTreeLeaves(bChild).map((l) => l.id));
+      const aBoxes = leaves.filter((l) => aIds.has(l.id));
+      const bBoxes = leaves.filter((l) => bIds.has(l.id));
+      if (aBoxes.length && bBoxes.length) {
+        const pairStart = isRow ? Math.min(...aBoxes.map((l) => l.x)) : Math.min(...aBoxes.map((l) => l.y));
+        const pairEnd = isRow ? Math.max(...bBoxes.map((l) => l.x + l.w)) : Math.max(...bBoxes.map((l) => l.y + l.h));
+        const usablePair = Math.max(0, pairEnd - pairStart - g);
+        const effMinRatio = Number.isFinite(minRatio) ? Math.max(0.01, Math.min(0.49, minRatio)) : 0.12;
+        const pad = usablePair * effMinRatio;
+        minAllowedPx = pairStart + pad + g / 2 - 0.5;
+        maxAllowedPx = pairEnd - pad - g / 2 + 0.5;
+      }
+    }
+  }
+
+  const ignoredSet = new Set(
+    Array.isArray(ignore) ? ignore.map((it) => `${it?.runId ?? ""}:${it?.index ?? ""}`) : [],
+  );
+  ignoredSet.add(`${runId}:${index}`);
+
+  let best = null;
+  for (const other of splitters) {
+    if (other.dir !== cur.dir) continue;
+    if (ignoredSet.has(`${other.runId}:${other.index}`)) continue;
+    const othC0 = isRow ? other.y : other.x;
+    const othC1 = isRow ? other.y + other.h : other.x + other.w;
+    // Only snap to borders in other columns/rows (non-overlapping cross-axis spans)
+    const crossGap = Math.max(curC0 - othC1, othC0 - curC1);
+    if (crossGap < -(g + 4)) continue;
+
+    const othCenter = isRow ? other.x + other.w / 2 : other.y + other.h / 2;
+    if (othCenter < minAllowedPx || othCenter > maxAllowedPx) continue;
+    const dist = Math.abs(proposedMainPx - othCenter);
+    if (dist > snapPx) continue;
+    const adjacent = crossGap <= g + 8;
+    if (
+      !best ||
+      dist < best.dist - 0.5 ||
+      (Math.abs(dist - best.dist) <= 0.5 && adjacent && !best.adjacent)
+    ) {
+      best = { dist, targetPx: othCenter, adjacent };
+    }
+  }
+
+  if (!best) {
+    return {
+      snapped: false,
+      coordPx: proposedMainPx,
+      deltaPx: proposedMainPx - curCenter,
+      snapTargetPx: null,
+      guideSegments: [],
+    };
+  }
+
+  // Build continuous visual snap guide spanning dragged border + all aligned neighbor borders
+  let minC = curC0;
+  let maxC = curC1;
+  for (const other of splitters) {
+    if (other.dir !== cur.dir) continue;
+    const othCenter = isRow ? other.x + other.w / 2 : other.y + other.h / 2;
+    if (Math.abs(othCenter - best.targetPx) <= 2.5) {
+      const othC0 = isRow ? other.y : other.x;
+      const othC1 = isRow ? other.y + other.h : other.x + other.w;
+      if (othC0 < minC) minC = othC0;
+      if (othC1 > maxC) maxC = othC1;
+    }
+  }
+
+  const guideRect = isRow
+    ? { x: best.targetPx - 1, y: minC, w: 2, h: Math.max(2, maxC - minC) }
+    : { x: minC, y: best.targetPx - 1, w: Math.max(2, maxC - minC), h: 2 };
+
+  return {
+    snapped: true,
+    coordPx: best.targetPx,
+    deltaPx: best.targetPx - curCenter,
+    snapTargetPx: best.targetPx,
+    guideSegments: [guideRect],
+  };
+}
+
+/**
+ * Find all unique corner intersections (4-way crosses and T-junctions) where vertical and
+ * horizontal window borders meet in `bounds` pixel coordinates.
+ */
+export function findBorderIntersections(tree, bounds, { gap = 0 } = {}) {
+  if (!tree || tree.kind !== "run") return [];
+  const b = bounds && bounds.w > 0 && bounds.h > 0 ? bounds : { x: 0, y: 0, w: SPLIT_UNIT, h: SPLIT_UNIT };
+  const g = Math.max(0, Number(gap) || 0);
+  const { splitters } = computeTreeRects(tree, b.x, b.y, b.w, b.h, g);
+  const vList = splitters.filter((s) => s.dir === "row");
+  const hList = splitters.filter((s) => s.dir === "column");
+  if (!vList.length || !hList.length) return [];
+
+  const tol = g + 3;
+  const rawPts = [];
+  for (const v of vList) {
+    const vx = v.x + v.w / 2;
+    for (const h of hList) {
+      const hy = h.y + h.h / 2;
+      if (vx >= h.x - tol && vx <= h.x + h.w + tol && hy >= v.y - tol && hy <= v.y + v.h + tol) {
+        rawPts.push({ x: vx, y: hy, v, h });
+      }
+    }
+  }
+
+  // Merge coincident hits (e.g. a 4-way cross where top & bottom vertical seams meet a horizontal seam)
+  const corners = [];
+  const mergeTol = Math.max(4, Math.round(g * 0.5) + 3);
+  for (const pt of rawPts) {
+    let bucket = corners.find((c) => Math.hypot(c.x - pt.x, c.y - pt.y) <= mergeTol);
+    if (!bucket) {
+      bucket = { x: pt.x, y: pt.y, vSeams: [], hSeams: [] };
+      corners.push(bucket);
+    }
+    if (!bucket.vSeams.some((s) => s.runId === pt.v.runId && s.index === pt.v.index)) {
+      bucket.vSeams.push(pt.v);
+    }
+    if (!bucket.hSeams.some((s) => s.runId === pt.h.runId && s.index === pt.h.index)) {
+      bucket.hSeams.push(pt.h);
+    }
+  }
+
+  return corners.map((c, idx) => {
+    const xAvg = c.vSeams.reduce((acc, s) => acc + s.x + s.w / 2, 0) / c.vSeams.length;
+    const yAvg = c.hSeams.reduce((acc, s) => acc + s.y + s.h / 2, 0) / c.hSeams.length;
+    const vSpansBoth =
+      c.vSeams.length >= 2 ||
+      c.vSeams.some((s) => s.y < yAvg - tol && s.y + s.h > yAvg + tol);
+    const hSpansBoth =
+      c.hSeams.length >= 2 ||
+      c.hSeams.some((s) => s.x < xAvg - tol && s.x + s.w > xAvg + tol);
+    return {
+      id: `corner-${idx}`,
+      x: xAvg,
+      y: yAvg,
+      kind: vSpansBoth && hSpansBoth ? "cross" : "t-junction",
+      vSeams: c.vSeams.map((s) => ({ runId: s.runId, index: s.index, x: s.x, y: s.y, w: s.w, h: s.h })),
+      hSeams: c.hSeams.map((s) => ({ runId: s.runId, index: s.index, x: s.x, y: s.y, w: s.w, h: s.h })),
+    };
+  });
+}
+
+/** Hit-test `(px, py)` against border intersections within `radiusPx` (returns closest corner or `null`). */
+export function hitTestCornerHandle(tree, px, py, bounds, { gap = 0, radiusPx = 14 } = {}) {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  const corners = findBorderIntersections(tree, bounds, { gap });
+  let best = null;
+  for (const c of corners) {
+    const d = Math.hypot(px - c.x, py - c.y);
+    if (d <= radiusPx && (!best || d < best.d)) {
+      best = { d, corner: c };
+    }
+  }
+  return best ? best.corner : null;
+}
+
+/**
+ * Resolve simultaneous 2D corner drag handles for all vertical & horizontal seams meeting at `corner`.
+ * Every handle maps directly to an existing `(runId, index)` sibling pair in `tree` (zero refactor needed),
+ * so the UI can resize both axes at 60fps in lockstep while snapping X and Y independently.
+ */
+export function resolveCornerDrag(tree, corner, { bounds = null, gap = 0, idPrefix = "space-wall" } = {}) {
+  if (!tree || !corner) return { ok: false, reason: "missing" };
+  const b = bounds && bounds.w > 0 && bounds.h > 0 ? bounds : { x: 0, y: 0, w: SPLIT_UNIT, h: SPLIT_UNIT };
+  const g = Math.max(0, Number(gap) || 0);
+  const nodeIdOf = (n) => (n.kind === "run" ? `${idPrefix}-run-${n.id}` : `${idPrefix}-leaf-${n.id}`);
+  const { leaves: pxLeaves } = computeTreeRects(tree, b.x, b.y, b.w, b.h, g);
+
+  const buildHandles = (seamList, dir) => {
+    const isRow = dir === "row";
+    const out = [];
+    for (const s of seamList ?? []) {
+      const hit = findSplitNode(tree, s.runId);
+      if (!hit || hit.node.kind !== "run") continue;
+      const a = hit.node.children?.[s.index];
+      const bNode = hit.node.children?.[s.index + 1];
+      if (!a || !bNode) continue;
+      const runLeafIds = new Set(listTreeLeaves(hit.node).map((l) => l.id));
+      const runBoxes = pxLeaves.filter((l) => runLeafIds.has(l.id));
+      const seamGapPx = g * Math.max(0, hit.node.children.length - 1);
+      let runSpanPx;
+      if (runBoxes.length) {
+        const rawSpan = isRow
+          ? Math.max(...runBoxes.map((l) => l.x + l.w)) - Math.min(...runBoxes.map((l) => l.x))
+          : Math.max(...runBoxes.map((l) => l.y + l.h)) - Math.min(...runBoxes.map((l) => l.y));
+        runSpanPx = Math.max(120, rawSpan - seamGapPx);
+      } else {
+        const runSpanUnits = runSpanUnitsFor(tree, s.runId, dir);
+        runSpanPx = Math.max(120, (runSpanUnits / SPLIT_UNIT) * (isRow ? b.w : b.h) - seamGapPx);
+      }
+      out.push({
+        runId: s.runId,
+        index: s.index,
+        dir,
+        aNodeId: nodeIdOf(a),
+        bNodeId: nodeIdOf(bNode),
+        startA: a.weight,
+        startB: bNode.weight,
+        pairTotal: a.weight + bNode.weight,
+        runSpanPx,
+        centerPx: isRow ? s.x + s.w / 2 : s.y + s.h / 2,
+        segment: { x: s.x, y: s.y, w: Math.max(g, s.w), h: Math.max(g, s.h) },
+      });
+    }
+    return out;
+  };
+
+  const vHandles = buildHandles(corner.vSeams, "row");
+  const hHandles = buildHandles(corner.hSeams, "column");
+  if (!vHandles.length && !hHandles.length) return { ok: false, reason: "missing" };
+  return {
+    ok: true,
+    corner,
+    vHandles,
+    hHandles,
+    segments: [...vHandles.map((h) => h.segment), ...hHandles.map((h) => h.segment)],
+  };
+}
+
+/**
+ * Convenience helper: plan + refactor + resize a seam in one atomic pure step (great for tests & keyboard resize).
+ */
+export function resizeLocalSeam(tree, runId, index, pointerCrossFrac, deltaUnits, { fullChain = false, minRatio = 0.12 } = {}) {
+  const plan = findLocalResizePlan(tree, runId, index, pointerCrossFrac, { fullChain });
+  if (!plan.ok) return { ok: false, reason: plan.reason };
+  const resized = resizeTreePair(plan.refactoredTree, plan.targetRunId, plan.targetIndex, deltaUnits, minRatio);
+  if (!resized.ok) return { ok: false, reason: resized.reason, plan };
+  return { ok: true, tree: resized.tree, plan };
 }
 
 /** Produce a compact human-readable topology badge for any split tree (e.g. "2×2", "2×2 | 1×1"). */
@@ -2261,15 +3255,32 @@ export function suggestUniqueSpaceName(spaceList, cwdOrHint = "") {
 }
 
 /**
- * Pick the next agent needing attention: cycles blocked agents first, then done agents.
- * Returns null if no agent is currently blocked or done.
+ * Pick the next agent needing attention: cycles blocked agents first, then triaged done/unread agents.
+ * Respects Lounge Attention Triage (Settle, Snooze, 2s done-debounce, Mark Unread) and skips pinned-only
+ * idle entries. Returns null if no agent currently needs attention.
  */
-export function nextAttentionTarget(agentList, currentTerminal) {
+export function nextAttentionTarget(
+  agentList,
+  currentTerminal,
+  { triageMap = null, doneSinceMap = null, nowMs = Date.now(), doneGraceMs = 2000 } = {},
+) {
   const list = Array.isArray(agentList) ? agentList : [];
-  const blocked = list.filter((a) => a?.status === "blocked");
+  const blocked = [];
+  const attention = [];
+  for (const a of list) {
+    if (!a) continue;
+    const tr = evaluateAgentTriage(a, triageMap?.[a.address], nowMs, {
+      doneGraceMs,
+      doneSinceMs: doneSinceMap?.[a.address],
+    });
+    if (tr.effectiveStatus === "blocked") {
+      blocked.push(a);
+    } else if (tr.needsAttention) {
+      attention.push(a);
+    }
+  }
   if (blocked.length) return cycleAttention(blocked, currentTerminal);
-  const done = list.filter((a) => a?.status === "done");
-  if (done.length) return cycleAttention(done, currentTerminal);
+  if (attention.length) return cycleAttention(attention, currentTerminal);
   return null;
 }
 
@@ -2866,7 +3877,7 @@ export function buildVisitState(saved, targetSlot, { focusedSlotKey = null, focu
   const targetKey = slotKeyOf(targetSlot);
   const existingIdx = saved.slots.findIndex((s) => slotKeyOf(s) === targetKey);
   if (existingIdx >= 0) {
-    const nextSlots = saved.slots.map((s, i) => (i === existingIdx ? { ...s, terminal: targetSlot.terminal ?? s.terminal } : { ...s }));
+    const nextSlots = switchCardTerminal(saved.slots, existingIdx, targetSlot.terminal).map((s) => ({ ...s }));
     return {
       slots: nextSlots,
       splitTree: cloneSplitTree(saved.splitTree),
@@ -3073,6 +4084,39 @@ export function assignJumpHints(slots = [], allSpaces = []) {
  * returns `{ handled: false }` for free-form natural language so an optional
  * fast-LLM backend (`mayor-feed`) can answer and return safe actions.
  */
+/**
+ * Decide what to do with the newest mayor-feed reply. Pure, so it can be tested.
+ * Returns null when there is nothing new, else `{ id, reply, actions }`. Actions of a
+ * reply older than `maxActionAgeMs` are dropped: the wall must not jump long after the ask.
+ */
+export function nextMayorReply(res, doneId, nowMs, maxActionAgeMs = 60000) {
+  if (!res || typeof res !== "object" || !res.id || res.id === doneId) return null;
+  const age = nowMs - (Number(res.at) || 0);
+  const fresh = age <= maxActionAgeMs;
+  return {
+    id: res.id,
+    reply: typeof res.reply === "string" && age <= 10 * 60000 ? res.reply : "", // older: nobody is waiting
+    actions: fresh && Array.isArray(res.actions) ? res.actions : [],
+  };
+}
+
+/**
+ * "hi, pls set up 3x3 equally spaced grid", "3x3 pls!" -> "3x3". A lone grid size is taken as
+ * the ask; "" for questions, negations, other commands and anything naming several sizes
+ * without a clear "to <size>".
+ */
+function gridSizeInSentence(low) {
+  if (low.includes("?") || low.includes("|")) return "";
+  if (/\b(?:not|no|never|don'?t|isn'?t|can'?t|won'?t|didn'?t|why|how|what|which|when|who)\b/.test(low)) return "";
+  if (/^(?:visit|compare|star|save|preset|theme|pack|focus|snooze|settle|pin|unread|find|search)\b/.test(low)) return "";
+  const size = /\b(\d+)\s*(?:x|×|by)\s*(\d+)\b/g;
+  const hits = [...low.matchAll(size)];
+  const target = hits.length === 1 ? hits[0] : hits.length === 2 && /\b(?:to|into)\s+(?:an?\s+)?$/.test(low.slice(0, hits[1].index)) ? hits[1] : null;
+  if (!target) return "";
+  const [cols, rows] = [Number(target[1]), Number(target[2])];
+  return cols >= 1 && rows >= 1 && cols * rows <= MAX_WALL_TILES ? `${cols}x${rows}` : "";
+}
+
 export function parseMayorCommand(rawInput) {
   const raw = String(rawInput ?? "").trim();
   if (!raw) return { handled: false };
@@ -3084,6 +4128,14 @@ export function parseMayorCommand(rawInput) {
       handled: true,
       actions: [{ kind: "wallCmd", cmd: `set:${low}:` }],
       reply: `Roger that — switching the wall to ${low}.`,
+    };
+  }
+  const spoken = gridSizeInSentence(low);
+  if (spoken) {
+    return {
+      handled: true,
+      actions: [{ kind: "wallCmd", cmd: `set:${spoken}:` }],
+      reply: `Roger that — switching the wall to an even ${spoken}.`,
     };
   }
   if (low === "focus" || low === "focus mode") {
@@ -3110,7 +4162,13 @@ export function parseMayorCommand(rawInput) {
   if (low === "jump" || low === "letters") {
     return { handled: true, actions: [{ kind: "openJump" }], reply: "Station badges up — press any tile letter." };
   }
-  if (low === "files" || low === "diff" || low === "changes") {
+  if (low === "hide files" || low === "close files" || low === "files off") {
+    return { handled: true, actions: [{ kind: "setFilesDrawer", mode: "off" }], reply: "Closed the in-wall Files & Changes drawer." };
+  }
+  if (low === "diff" || low === "changes") {
+    return { handled: true, actions: [{ kind: "setFilesDrawer", mode: "changes" }], reply: "Opened the in-wall Changes drawer." };
+  }
+  if (low === "files") {
     return { handled: true, actions: [{ kind: "toggleFiles" }], reply: "Toggled the in-wall Files & Changes drawer." };
   }
   if (low === "quota" || low === "usage" || low === "limits") {
@@ -3199,4 +4257,137 @@ export function parseMayorCommand(rawInput) {
     };
   }
   return { handled: false };
+}
+
+/**
+ * Choose the highest-priority same-space Compare pair for Major Tom's suggestion chip.
+ * Prioritizes `blocked` and triaged attention (`done`/`unread`) agents first so a 3+ agent
+ * space never proposes two `working` agents while ignoring the one that actually finished.
+ */
+export function pickMayorComparePair(
+  agentList,
+  { labels = null, triageMap = null, doneSinceMap = null, nowMs = Date.now(), doneGraceMs = 2000 } = {},
+) {
+  const bySpace = new Map();
+  for (const a of agentList ?? []) {
+    if (!a?.space || !a?.address) continue;
+    const list = bySpace.get(a.space) ?? [];
+    list.push(a);
+    bySpace.set(a.space, list);
+  }
+  const rankOf = (a) => {
+    const tr = evaluateAgentTriage(a, triageMap?.[a.address], nowMs, {
+      doneGraceMs,
+      doneSinceMs: doneSinceMap?.[a.address],
+    });
+    if (tr.effectiveStatus === "blocked") return 0;
+    if (tr.needsAttention) return 1;
+    if (tr.effectiveStatus === "done") return 2;
+    if (tr.effectiveStatus === "working") return 3;
+    return 4;
+  };
+  const nameOf = (a) => {
+    const tag = labels instanceof Map ? labels.get(a.address) : labels?.[a.address];
+    return tag?.name || a.space_name || a.address;
+  };
+  let best = null;
+  let bestRank = Infinity;
+  for (const list of bySpace.values()) {
+    if (list.length < 2) continue;
+    const scored = list.map((a, idx) => ({ a, idx, rank: rankOf(a) }));
+    scored.sort((x, y) => (x.rank !== y.rank ? x.rank - y.rank : x.idx - y.idx));
+    if (scored[0].rank > 1) continue;
+    if (scored[0].rank < bestRank) {
+      bestRank = scored[0].rank;
+      const first = scored[0].a;
+      const second = scored[1].a;
+      best = {
+        a: nameOf(first),
+        b: nameOf(second),
+        terminalA: first.address,
+        spaceIdA: first.space,
+        terminalB: second.address,
+        spaceIdB: second.space,
+      };
+      if (bestRank === 0) break;
+    }
+  }
+  return best;
+}
+
+/**
+ * Context-aware 1-click chips for Ground Control ("Major Tom") so users
+ * discover power features organically at the moment they actually help.
+ * Every chip carries a typed `action` so clicking a UI chip ALWAYS executes
+ * deterministically and NEVER silently falls through to an LLM request.
+ */
+export function suggestMayorChips({
+  visiting = false,
+  constellation = "",
+  blockedAgents = [],
+  comparePair = null,
+  tileCount = 0,
+  hasQuota = false,
+  dark = false,
+  filesOpen = false,
+} = {}) {
+  const chips = [];
+  const push = (id, label, cmd, action, accent = false) => {
+    if (chips.length >= 6 || chips.some((c) => c.id === id)) return;
+    chips.push({ id, label, cmd, action, accent });
+  };
+
+  if (visiting) {
+    push("back", "← Back", "back", { kind: "visitBack" }, true);
+    push("keep", "Keep layout", "keep", { kind: "visitKeep" }, false);
+  }
+  if (constellation) {
+    push("unstar", "Clear ★", "clear stars", { kind: "constellation", query: "" }, false);
+  }
+  if (Array.isArray(blockedAgents) && blockedAgents.length) {
+    const top = blockedAgents[0];
+    const name = String(top?.name || top?.terminal || "").trim();
+    if (name) {
+      push(
+        "visit-blocked",
+        `Visit ${name.slice(0, 12)} (!)`,
+        `visit ${name}`,
+        { kind: "visit", target: name, terminal: top?.terminal || null, spaceId: top?.spaceId || null },
+        true,
+      );
+    }
+  }
+  if (comparePair && (comparePair.terminalA || comparePair.a) && (comparePair.terminalB || comparePair.b)) {
+    const aLbl = String(comparePair.a || comparePair.terminalA).slice(0, 8);
+    const bLbl = String(comparePair.b || comparePair.terminalB).slice(0, 8);
+    push(
+      "cmp-pair",
+      `Compare ${aLbl} vs ${bLbl}`,
+      `compare ${aLbl} vs ${bLbl}`,
+      {
+        kind: "compare",
+        a: String(comparePair.a || ""),
+        b: String(comparePair.b || ""),
+        terminalA: comparePair.terminalA || null,
+        spaceIdA: comparePair.spaceIdA || null,
+        terminalB: comparePair.terminalB || null,
+        spaceIdB: comparePair.spaceIdB || null,
+      },
+      false,
+    );
+  }
+  if (tileCount !== 4) push("2x2", "2×2", "2x2", { kind: "wallCmd", cmd: "set:2x2:" }, false);
+  if (tileCount !== 6) push("3x2", "3×2", "3x2", { kind: "wallCmd", cmd: "set:3x2:" }, false);
+  if (tileCount !== 9) push("3x3", "3×3", "3x3", { kind: "wallCmd", cmd: "set:3x3:" }, false);
+  push("focus", "Focus", "focus", { kind: "wallCmd", cmd: "focus" }, false);
+  push(
+    "files",
+    filesOpen ? "Hide Files" : "Files",
+    filesOpen ? "hide files" : "files",
+    { kind: "setFilesDrawer", mode: filesOpen ? "off" : "files" },
+    false,
+  );
+  if (hasQuota) push("quota", "Quota", "quota", { kind: "wallCmd", cmd: "quota" }, false);
+  push("theme", dark ? "Light" : "Dark", dark ? "light" : "dark", { kind: "wallCmd", cmd: `theme:${dark ? "light" : "dark"}` }, false);
+  return chips.slice(0, 6);
 }

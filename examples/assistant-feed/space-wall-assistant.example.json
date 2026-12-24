@@ -1,0 +1,23 @@
+{
+  "profile": {
+    "name": "Major Tom",
+    "shortName": "Major Tom",
+    "role": "Space Wall Copilot",
+    "avatar": ""
+  },
+  "backend": {
+    "type": "claude",
+    "model": "haiku",
+    "timeout_sec": 45,
+    "api_url": "http://127.0.0.1:11434/v1/chat/completions",
+    "api_key_env": "OPENAI_API_KEY",
+    "command": []
+  },
+  "local_chat": {
+    "enabled": false,
+    "path": "~/.local/share/herdr-space-wall/chat.jsonl",
+    "title": "Team Notes & Decisions",
+    "actor": "Me",
+    "poll_ms": 3000
+  }
+}

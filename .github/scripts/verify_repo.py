@@ -36,9 +36,22 @@ MOD_FILES.update(
 )
 MOD_FILES.update(
     f"icons/{name}.svg"
-    for name in "plus minus swap-h swap-v maximize restore expand close add-col-right add-row-bottom grip bookmark".split()
+    for name in "plus minus swap-h swap-v maximize restore expand close add-col-right add-row-bottom grip bookmark panel-right".split()
 )
-ROOT_FILES = {"README.md", "RECIPE.md", "keys.json", "LICENSE", "preview.png", "layouts/space-wall.json"}
+ROOT_FILES = {
+    "README.md",
+    "RECIPE.md",
+    "keys.json",
+    "LICENSE",
+    "preview.png",
+    "layouts/space-wall.json",
+    "docs/ASSISTANT.md",
+    "examples/assistant-feed/mod.json",
+    "examples/assistant-feed/main.js",
+    "examples/assistant-feed/assistant_bridge.py",
+    "examples/assistant-feed/test_assistant_bridge.py",
+    "examples/assistant-feed/space-wall-assistant.example.json",
+}
 REPO_ONLY_FILES = {
     ".github/scripts/verify_repo.py",
     ".github/workflows/ci.yml",
