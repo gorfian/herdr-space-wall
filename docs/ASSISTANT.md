@@ -28,7 +28,7 @@ use the optional starter mod in `examples/assistant-feed/` configured by a singl
 
 ## 2. Choose an LLM backend (`space-wall-assistant.json`)
 
-> **Privacy note:** Each free-form assistant prompt sends your current workspace snapshot (space names, tab titles, and agent statuses) to whichever AI backend or service you configure below. Keep `backend.type` set to `"none"` or use local `"ollama"` if you want zero cloud calls.
+> **Choose the destination before enabling the helper.** The example selects the Claude CLI. Set `backend.type` to `"none"` for built-in commands without an AI backend. A free-form request sends your prompt and a workspace snapshot to the configured backend. The snapshot can include space and machine names, agent labels, terminal addresses and statuses, quota percentages and stage IDs. Prompts and replies can appear in shared mod state. The local bridge receives the request as a Base64 command argument, which local process tools can read. Keep private information out of requests.
 
 Set `backend.type` to whichever tool you already use (Python 3.10+ stdlib only, zero extra packages):
 
@@ -41,10 +41,12 @@ Set `backend.type` to whichever tool you already use (Python 3.10+ stdlib only, 
     "type": "openai_compat",
     "api_url": "http://127.0.0.1:11434/v1/chat/completions",
     "model": "llama3.2",
-    "api_key_env": "OPENAI_API_KEY"
+    "api_key_env": ""
   }
   ```
-  Store API keys in your shell environment variable named by `api_key_env` — never paste secrets into JSON files.
+  For a local server that needs no authentication, leave `api_key_env` blank or omit it. If upgrading from an earlier example, clear any inherited `"api_key_env": "OPENAI_API_KEY"` entry in your local configuration. Existing files retain that setting.
+
+  For an authenticated service, set `api_url` to its final HTTPS endpoint and `api_key_env` to the **name** of the environment variable holding that service's key. Keep the key itself out of the JSON file. Only the named variable supplies a bearer token. The helper refuses redirects. If the service has moved, verify the new destination before updating the URL.
 - **Custom command:** `"type": "custom", "command": ["my-helper", "--json"]` (receives prompt on stdin, prints plain text or `{"reply": "...", "actions": [...]}` on stdout).
 - **Disable LLM backend (local commands + optional chat only):** `"type": "none"`.
 

@@ -51,6 +51,32 @@ test("classifySendResult parses structured hc JSON errors and timeout draft canc
   const draftTimeout = classifySendResult(1, "", "command timed out after 6500ms", { timedOut: true });
   assert.equal(draftTimeout.status, "skipped_draft");
   assert.equal(draftTimeout.skipped, true);
+
+  const peerUnreachable = classifySendResult(
+    1,
+    "",
+    "remote-box: unreachable for 43h (cannot reach user@remote-box: ssh: connect to host remote-box port 22: Connection timed out)",
+  );
+  assert.equal(peerUnreachable.status, "error");
+  assert.equal(peerUnreachable.skipped, false);
+  assert.equal(peerUnreachable.ok, false);
+});
+
+test("broadcast caps per-machine concurrency while supporting >16 targets", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const fakeHc = async () => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight -= 1;
+    return { code: 0, stdout: '{"ok":true}', stderr: "" };
+  };
+  const targets = Array.from({ length: 20 }, (_, i) => ({ address: `peer-a/t${i}`, name: `Agent${i}`, space: "Ops" }));
+  const res = await dispatchHubRequest({ id: "b-cap", type: "broadcast", template: "ping", targets }, fakeHc);
+  assert.equal(res.sentCount, 20);
+  assert.equal(res.results.length, 20);
+  assert.ok(peak <= 4, `expected peak concurrency <= 4, got ${peak}`);
 });
 
 test("broadcast runs in parallel, isolates bad/throwing/timed-out targets, and never passes --force", async () => {

@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "My words",
+  "overlay": { "kind": "window", "key": "recall-words" },
+  "palette": [
+    { "title": "My words: Browse my prompts", "command": "mod.open:my-words", "group": "Navigation", "words": "recall input history questions prompts replies context" }
+  ]
+}

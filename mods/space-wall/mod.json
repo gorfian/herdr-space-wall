@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "version": "1.13.1",
+  "version": "2.0.0",
   "title": "Space Wall",
   "overlay": {
     "kind": "dialog",
@@ -8,6 +8,13 @@
     "height": 500
   },
   "palette": [
+    {
+      "title": "Space Wall: Recall",
+      "command": "space-wall.recall",
+      "group": "Layout",
+      "words": "search recall find documents tabs",
+      "about": "Search with Recall when configured, or open Quick Jump for live tabs."
+    },
     {
       "title": "Space Wall: Toggle",
       "command": "space-wall.toggle",
@@ -23,11 +30,11 @@
       "about": "Go to the agent that has waited longest. Run it again for the next one; it never moves on by itself"
     },
     {
-      "title": "Space Wall: Ask Many Agents",
+      "title": "Space Wall: Broadcast to Agents",
       "command": "space-wall.ask",
       "group": "Layout",
-      "words": "ask many broadcast send message several agents prompt all bake-off compare space wall",
-      "about": "Send one message to the agents you tick, then step through their answers (needs the optional user-hub helper)"
+      "words": "broadcast announce ask many send message several agents prompt all bake-off compare space wall",
+      "about": "Broadcast one message to the agents you tick, then step through their answers (needs the optional user-hub helper)"
     },
     {
       "title": "Space Wall: Pass Work On to Another Agent",
@@ -84,6 +91,13 @@
       "group": "Layout",
       "words": "new tab terminal agent tile create space wall",
       "about": "Open a new terminal or agent tab directly inside the focused Space Wall tile"
+    },
+    {
+      "title": "Space Wall: Toggle YOLO Mode (Skip Permissions)",
+      "command": "space-wall.yolo",
+      "group": "Layout",
+      "words": "yolo dangerously skip permissions bypass auto approve agent launch space wall",
+      "about": "Toggle launching new agent tabs without permission prompts (Claude, Codex, Antigravity, Gemini)"
     },
     {
       "title": "Space Wall: Add a Tile (Drag to Place)",

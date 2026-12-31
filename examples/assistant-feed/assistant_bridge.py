@@ -135,14 +135,24 @@ def run_cli_backend(cmd: list[str], stdin_text: str | None, timeout_sec: float) 
     return proc.stdout
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A configured endpoint is the only destination for the workspace and credential."""
+
+    def redirect_request(self, *args):
+        return None
+
+
 def call_openai_compat(backend: dict, user_prompt: str, timeout_sec: float) -> str:
-    url = str(backend.get("api_url") or "http://127.0.0.1:11434/v1/chat/completions").strip()
+    endpoint = str(backend.get("api_url") or "").strip()
+    url = endpoint or "http://127.0.0.1:11434/v1/chat/completions"
     model = str(backend.get("model") or "llama3.2").strip()
-    key_env = str(backend.get("api_key_env") or "OPENAI_API_KEY").strip()
+    # Never borrow an ambient cloud key for a local or third-party server.
+    key_env = backend.get("api_key_env")
+    key_env = key_env.strip() if isinstance(key_env, str) else ""
+    if key_env and not endpoint:
+        raise RuntimeError("Set backend.api_url explicitly when using backend.api_key_env.")
     api_key = os.environ.get(key_env, "").strip() if key_env else ""
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     body = json.dumps(
         {
             "model": model,
@@ -154,9 +164,16 @@ def call_openai_compat(backend: dict, user_prompt: str, timeout_sec: float) -> s
         }
     ).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    opener = urllib.request.build_opener(NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise RuntimeError("Backend redirected. Set backend.api_url to the final endpoint.") from exc
+        raise RuntimeError(f"HTTP backend returned status {exc.code}.") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"HTTP backend unreachable: {exc}") from exc
     choices = data.get("choices") or []

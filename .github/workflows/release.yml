@@ -34,8 +34,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Space Wall unit tests
-        run: node --test mods/space-wall/grid.test.mjs
+      - name: Run Space Wall and optional companion tests
+        run: |
+          node --test mods/space-wall/grid.test.mjs
+          node --test examples/user-hub/helpers.test.mjs
+          python -B -m unittest discover -s examples/recall
+          python -B -m unittest discover -s examples/assistant-feed
 
       - name: Validate tag format, repo integrity, and build deterministic ZIP
         env:

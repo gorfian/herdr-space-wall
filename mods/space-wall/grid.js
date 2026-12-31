@@ -527,6 +527,7 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
   const groupByKey = new Map(groups.map((g) => [g.key, g]));
   const spaceById = new Map((spaceList ?? []).map((s) => [s.id, s]));
   const isolatedIds = new Set((slots ?? []).filter((s) => s?.isolated && s.spaceId).map((s) => s.spaceId));
+  const ownTile = new Set((slots ?? []).filter((s) => s?.perTerminal && s.terminal).map((s) => s.terminal));
   const result = [];
   const seenKeys = new Set();
   const seenTerms = new Set();
@@ -554,9 +555,9 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
       if (seenKeys.has(isoKey)) continue;
       const items = terminalsForSpace(sp, paneList, agentList);
       if (!items.length) continue;
-      const liveTerm = items.some((i) => i.terminal === slot.terminal)
-        ? slot.terminal
-        : leadTerminalForGroup([sp], paneList, agentList);
+      const free = items.filter((i) => !seenTerms.has(i.terminal) && !ownTile.has(i.terminal));
+      const lead = leadTerminalForGroup([sp], paneList, agentList);
+      const liveTerm = (free.find((i) => i.terminal === slot.terminal) ?? free.find((i) => i.terminal === lead) ?? free[0])?.terminal;
       if (!liveTerm) continue;
       seenKeys.add(isoKey);
       seenTerms.add(liveTerm);
@@ -600,9 +601,10 @@ export function reconcileSlots(slots, spaceList, paneList, agentList, { mergeByN
     const items = terminalsForGroup(effectiveSpaces, paneList, agentList);
     if (!items.length) continue;
 
-    const liveTerm = items.some((i) => i.terminal === slot.terminal)
-      ? slot.terminal
-      : leadTerminalForGroup(effectiveSpaces, paneList, agentList);
+    // A tab kept as its own tile stays there: this tile shows another of its tabs, or goes.
+    const free = items.filter((i) => !seenTerms.has(i.terminal) && !ownTile.has(i.terminal));
+    const lead = leadTerminalForGroup(effectiveSpaces, paneList, agentList);
+    const liveTerm = (free.find((i) => i.terminal === slot.terminal) ?? free.find((i) => i.terminal === lead) ?? free[0])?.terminal;
     if (!liveTerm) continue;
 
     seenKeys.add(grp.key);
@@ -1520,8 +1522,16 @@ export function reconcileSplitTree(tree, slots, { density = "auto", size = null 
     } else {
       const leaves = listTreeLeaves(next);
       const anchor = leaves[leaves.length - 1]?.id ?? null;
-      const inserted = insertLeafInTree(next, anchor, "right", k);
-      next = inserted.ok ? inserted.tree : next;
+      let inserted = insertLeafInTree(next, anchor, "right", k);
+      // Too deep there: any spot beside a tile will do, so a slot is never left without one.
+      for (const side of ["right", "bottom"]) {
+        for (const leaf of [...leaves].reverse()) {
+          if (!inserted.ok) inserted = insertLeafInTree(next, leaf.id, side, k);
+        }
+      }
+      if (!inserted.ok) inserted = insertLeafAtOuterEdge(next, "right", k);
+      if (!inserted.ok) return normalizeSplitTree(buildSplitTreeFromSlots(slots, { density, size }));
+      next = inserted.tree;
     }
   }
   return next ? normalizeSplitTree(next) : buildSplitTreeFromSlots(slots, { density, size });
@@ -4438,7 +4448,12 @@ export function attentionQueue(agentList, { triageMap = null, doneSinceMap = nul
 export function stepLap(lap, queue, liveAddresses) {
   const live = liveAddresses instanceof Set ? liveAddresses : new Set(liveAddresses ?? []);
   const seen = Array.isArray(lap?.seen) ? lap.seen : [];
-  const pool = lap?.kind === "answers" ? (lap.only ?? []) : (queue ?? []).map((q) => q.address);
+  const pool =
+    lap?.kind === "answers"
+      ? (lap.only ?? [])
+      : lap?.kind === "blocked"
+        ? (queue ?? []).filter((q) => q.blocked).map((q) => q.address)
+        : (queue ?? []).map((q) => q.address);
   const waiting = pool.filter((a) => live.has(a) && !seen.includes(a));
   if (!waiting.length) return { lap: null, target: null, left: 0 };
   const target = waiting[0];
@@ -4461,17 +4476,32 @@ export function hubOffers(ready, capability, nowMs = Date.now()) {
   return age > -HUB_FRESH_MS && age < HUB_FRESH_MS && ready.capabilities.includes(capability);
 }
 
-export const ASK_MAX = 16;
+export const ASK_MAX = 256;
+export const ASK_WARN_COUNT = 16;
+
+/** Compute a safe wait budget (ms) for a broadcast queued 4-at-a-time per machine. */
+export function broadcastWaitMs(targets, { baseMs = 30000, perBatchMs = 7000, padMs = 5000, concurrency = 4 } = {}) {
+  const counts = new Map();
+  for (const item of Array.isArray(targets) ? targets : []) {
+    const addr = String(typeof item === "string" ? item : item?.address || item?.terminal || "").trim();
+    if (!addr) continue;
+    const machine = addr.includes("/") ? addr.split("/")[0] : "__local__";
+    counts.set(machine, (counts.get(machine) ?? 0) + 1);
+  }
+  const busiest = counts.size ? Math.max(...counts.values()) : 0;
+  const batches = busiest > 0 ? Math.ceil(busiest / Math.max(1, concurrency)) : 0;
+  return Math.max(baseMs, batches * perBatchMs + padMs);
+}
 
 /** Splits chosen agents into those a message can go to now and those it can't, with the reason in plain words. */
-export function planAsk(agentList, chosen) {
+export function planAsk(agentList, chosen, { max = ASK_MAX } = {}) {
   const want = new Set(chosen ?? []);
   const targets = [];
   const held = [];
   for (const a of agentList ?? []) {
     if (!a?.address || !want.has(a.address)) continue;
     if (a.status === "blocked") held.push({ address: a.address, reason: "waiting for your answer" });
-    else if (targets.length >= ASK_MAX) held.push({ address: a.address, reason: `over the limit of ${ASK_MAX}` });
+    else if (max > 0 && targets.length >= max) held.push({ address: a.address, reason: `over the limit of ${max}` });
     else targets.push(a.address);
   }
   return { targets, held };
@@ -4601,4 +4631,124 @@ export function layoutConstellation(groups, w, h, { minGap = 30, pad = 24 } = {}
     }
     return { key: g.key, name: g.name, x: cx, y: cy, rx, ry, stars: placed };
   });
+}
+
+const YOLO_FLAGS_BY_KEY = {
+  claude: ["--dangerously-skip-permissions"],
+  antigravity: ["--dangerously-skip-permissions"],
+  agy: ["--dangerously-skip-permissions"],
+  codex: ["--dangerously-bypass-approvals-and-sandbox"],
+  gemini: ["--yolo"],
+  amp: ["--dangerously-allow-all"],
+  cursor: ["--yolo"],
+};
+
+const EXISTING_YOLO_FLAGS = new Set([
+  "--dangerously-skip-permissions",
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--dangerously-allow-all",
+  "--yolo",
+]);
+
+/** Return the permission-skipping CLI flags for a known agent, or [] if none is defined. */
+export function yoloFlagsForAgent(agent) {
+  if (!agent || typeof agent !== "object") return [];
+  const key = String(agent.key || "").trim().toLowerCase();
+  if (key && YOLO_FLAGS_BY_KEY[key]) return [...YOLO_FLAGS_BY_KEY[key]];
+  const binRaw = Array.isArray(agent.run) && agent.run.length ? String(agent.run[0] || "") : "";
+  const bin = binRaw.split(/[\\/]/).pop().replace(/\.(?:exe|cmd|bat|ps1)$/i, "").toLowerCase();
+  if (bin && YOLO_FLAGS_BY_KEY[bin]) return [...YOLO_FLAGS_BY_KEY[bin]];
+  return [];
+}
+
+/** Return the agent's launch argv, appending its verified YOLO flag when `yolo` is enabled. */
+export function applyYoloArgs(agent, yolo = false) {
+  const base = Array.isArray(agent?.run) ? agent.run.map(String).filter(Boolean) : [];
+  if (!yolo || !base.length) return base;
+  if (base.some((arg) => EXISTING_YOLO_FLAGS.has(arg))) return base;
+  const extra = yoloFlagsForAgent(agent);
+  return extra.length ? [...base, ...extra] : base;
+}
+
+const LOUNGE_SORTS = new Set(["space", "az", "status", "mru", "lru"]);
+
+export function normalizeLoungeSort(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return LOUNGE_SORTS.has(s) ? s : "space";
+}
+
+function cmpNatural(a, b) {
+  return String(a || "").localeCompare(String(b || ""), "en", { numeric: true, sensitivity: "base" });
+}
+
+/**
+ * Sort Cat Lounge agents stably by `"space"` (default: Space A-Z with group dividers, Agent A-Z inside),
+ * `"az"` (Agent A-Z across all Spaces), `"status"` (triage rank first),
+ * `"mru"` (most recently used/active first), or `"lru"` (least recently used/active first).
+ * Returns `[{ agent, groupKey }]` so the UI can draw subtle dividers between Space groups.
+ */
+export function sortLoungeAgents(
+  agentsList,
+  { sort = "space", spaceById = new Map(), names = new Map(), mergeByName = true, rankOf = null, lastUsedOf = null } = {},
+) {
+  const mode = normalizeLoungeSort(sort);
+  const list = Array.isArray(agentsList) ? [...agentsList] : [];
+  const meta = new Map();
+  for (const a of list) {
+    const sp = spaceById instanceof Map ? spaceById.get(a.space) : spaceById?.[a.space];
+    const rawSpaceName = String(sp?.name ?? a.space_name ?? "").trim();
+    const isUnnamed = sp?.named === false || !rawSpaceName;
+    const spaceLower = rawSpaceName.toLowerCase();
+    const machine = String(sp?.machine || "");
+    const displayName = String((names instanceof Map ? names.get(a.address) : names?.[a.address]) ?? (rawSpaceName || a.address || ""));
+    const groupKey = isUnnamed
+      ? "__unnamed__"
+      : mergeByName
+        ? `name:${spaceLower}`
+        : `id:${spaceLower}\0${machine}`;
+    const rawUsed = typeof lastUsedOf === "function" ? lastUsedOf(a) : a?.since;
+    const usedAt = typeof rawUsed === "number" && Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0;
+    meta.set(a.address, { rawSpaceName, isUnnamed, machine, displayName, groupKey, usedAt });
+  }
+
+  const cmpSpace = (ma, mb) => {
+    if (ma.isUnnamed !== mb.isUnnamed) return ma.isUnnamed ? 1 : -1;
+    const sd = cmpNatural(ma.rawSpaceName, mb.rawSpaceName);
+    if (sd !== 0) return sd;
+    if (!mergeByName) {
+      if (!ma.machine !== !mb.machine) return !ma.machine ? -1 : 1; // local first
+      const md = cmpNatural(ma.machine, mb.machine);
+      if (md !== 0) return md;
+    }
+    return 0;
+  };
+
+  list.sort((a, b) => {
+    const ma = meta.get(a.address);
+    const mb = meta.get(b.address);
+    if (mode === "mru" || mode === "lru") {
+      const ud = mode === "mru" ? mb.usedAt - ma.usedAt : ma.usedAt - mb.usedAt;
+      if (ud !== 0) return ud;
+    }
+    if (mode === "status" && typeof rankOf === "function") {
+      const rd = rankOf(a) - rankOf(b);
+      if (rd !== 0) return rd;
+    }
+    if (mode === "space" || mode === "status") {
+      const sc = cmpSpace(ma, mb);
+      if (sc !== 0) return sc;
+    }
+    const nd = cmpNatural(ma.displayName, mb.displayName);
+    if (nd !== 0) return nd;
+    if (mode === "az" || mode === "mru" || mode === "lru") {
+      const sc = cmpSpace(ma, mb);
+      if (sc !== 0) return sc;
+    }
+    return cmpNatural(a.address, b.address);
+  });
+
+  return list.map((agent) => ({
+    agent,
+    groupKey: mode === "space" ? meta.get(agent.address).groupKey : "",
+  }));
 }

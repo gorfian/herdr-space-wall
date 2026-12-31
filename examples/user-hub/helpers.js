@@ -5,7 +5,8 @@ const ANSI_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[
 const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const TEMPLATE_RE = /\{(name|space|terminal)\}/g;
 
-export const MAX_BROADCAST_TARGETS = 16;
+export const MAX_BROADCAST_TARGETS = 256;
+export const MAX_CONCURRENT_PER_MACHINE = 4;
 export const MAX_MESSAGE_CHARS = 8000;
 export const MAX_PEEK_LINES = 40;
 export const SEND_TIMEOUT_MS = 6500;
@@ -101,7 +102,19 @@ function tryParseErrorKind(text) {
   return null;
 }
 
+const PEER_NET_ERR_RE = /\b(?:unreachable|cannot reach|connection timed out|connection refused|connection reset|connection closed|no route to host|host is down|broken pipe)\b|\bssh:/i;
+
 export function classifySendResult(code, stdout = "", stderr = "", { timedOut = false } = {}) {
+  const raw = String(stderr || "").trim() || String(stdout || "").trim();
+  const low = raw.toLowerCase();
+  if (raw && PEER_NET_ERR_RE.test(raw)) {
+    return {
+      ok: false,
+      skipped: false,
+      status: "error",
+      detail: raw.slice(0, 200),
+    };
+  }
   if (timedOut) {
     return {
       ok: false,
@@ -132,8 +145,6 @@ export function classifySendResult(code, stdout = "", stderr = "", { timedOut = 
     }
   }
 
-  const raw = String(stderr || "").trim() || String(stdout || "").trim();
-  const low = raw.toLowerCase();
   if (code === 9 || low.includes("blocked") || low.includes("dialog") || low.includes("permission")) {
     return {
       ok: false,
@@ -179,8 +190,9 @@ export async function dispatchHubRequest(req, runHc) {
     if (!template) throw new Error("template is required");
     const onlyIf = String(req.onlyIf || "").trim().toLowerCase();
 
-    // Deduplicate valid addresses while preserving order & reporting bad targets cleanly
-    const jobs = [];
+    // Deduplicate valid addresses while preserving order & capping per-machine concurrency
+    const results = new Array();
+    const byMachine = new Map();
     const seen = new Set();
     for (const rawItem of rawTargets.slice(0, MAX_BROADCAST_TARGETS)) {
       const item = typeof rawItem === "string" ? { address: rawItem } : rawItem;
@@ -192,34 +204,41 @@ export async function dispatchHubRequest(req, runHc) {
       try {
         addr = validateAddress(rawAddr);
       } catch (err) {
-        jobs.push(
-          Promise.resolve({
-            address: String(rawAddr || ""),
-            name: name || String(rawAddr || "invalid"),
-            space,
-            ok: false,
-            skipped: false,
-            status: "error",
-            detail: String(err.message || err),
-          }),
-        );
+        results.push({
+          address: String(rawAddr || ""),
+          name: name || String(rawAddr || "invalid"),
+          space,
+          ok: false,
+          skipped: false,
+          status: "error",
+          detail: String(err.message || err),
+        });
         continue;
       }
       if (seen.has(addr)) continue;
       seen.add(addr);
+      const idx = results.length;
+      results.push(null);
       const msg = renderBroadcastTemplate(template, { name, space, address: addr });
       const args = buildSendArgs(addr, msg, { onlyIf });
-      jobs.push(
-        runSendGuarded(runHc, args).then((classified) => ({
-          address: addr,
-          name: name || addr,
-          space,
-          ...classified,
-        })),
-      );
+      const machine = addr.includes("/") ? addr.split("/")[0] : "__local__";
+      if (!byMachine.has(machine)) byMachine.set(machine, []);
+      byMachine.get(machine).push({ idx, addr, name: name || addr, space, args });
     }
 
-    const results = await Promise.all(jobs);
+    const runMachineQueue = async (queue) => {
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(MAX_CONCURRENT_PER_MACHINE, queue.length) }, async () => {
+        while (cursor < queue.length) {
+          const job = queue[cursor++];
+          const classified = await runSendGuarded(runHc, job.args);
+          results[job.idx] = { address: job.addr, name: job.name, space: job.space, ...classified };
+        }
+      });
+      await Promise.all(workers);
+    };
+    await Promise.all([...byMachine.values()].map(runMachineQueue));
+
     const sentCount = results.filter((r) => r.ok).length;
     const skippedCount = results.filter((r) => r.skipped).length;
     return {

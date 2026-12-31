@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - name: Preserve exact LF line endings across platforms
@@ -37,10 +37,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Space Wall & User Hub unit tests
-        run: |
-          node --test mods/space-wall/grid.test.mjs
-          node --test examples/user-hub/helpers.test.mjs
+      - name: Run Space Wall unit tests
+        run: node --test mods/space-wall/grid.test.mjs
+
+      - name: Run User Hub unit tests
+        run: node --test examples/user-hub/helpers.test.mjs
+
+      - name: Run offline Recall and My words tests
+        run: python -B -m unittest discover -s examples/recall
+
+      - name: Run offline Assistant tests
+        run: python -B -m unittest discover -s examples/assistant-feed
 
       - name: Verify manifests, SVGs, layout boundary, and deterministic ZIP
         run: python .github/scripts/verify_repo.py --build-zip dist
@@ -70,12 +77,21 @@ jobs:
           name: sha256-windows-latest
           path: checksums/windows
 
-      - name: Assert byte-for-byte identical archive across Linux and Windows
+      - name: Download macOS checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: sha256-macos-latest
+          path: checksums/macos
+
+      - name: Compare all three archives
         shell: bash
         run: |
           set -euo pipefail
           UBUNTU_LINE=$(cat checksums/ubuntu/*.sha256)
           WINDOWS_LINE=$(cat checksums/windows/*.sha256)
+          MAC_LINE=$(cat checksums/macos/*.sha256)
+          echo "macOS:   $MAC_LINE"
+          test "$UBUNTU_LINE" = "$MAC_LINE"
           echo "Ubuntu:  $UBUNTU_LINE"
           echo "Windows: $WINDOWS_LINE"
           test "$UBUNTU_LINE" = "$WINDOWS_LINE"
@@ -86,6 +102,7 @@ jobs:
             echo "| --- | --- |"
             echo "| ubuntu-latest | \`$UBUNTU_LINE\` |"
             echo "| windows-latest | \`$WINDOWS_LINE\` |"
+            echo "| macos-latest | \`$MAC_LINE\` |"
             echo ""
             echo "Result: **Byte-for-byte identical**"
           } >> "$GITHUB_STEP_SUMMARY"

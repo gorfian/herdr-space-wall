@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Recall",
+  "overlay": { "kind": "dialog", "width": 0.94, "height": 0.93, "frame": "none" },
+  "palette": [
+    { "title": "Recall: Search", "command": "mod.open:recall", "group": "Navigation", "words": "find search files tabs spaces history" }
+  ]
+}

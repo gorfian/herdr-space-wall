@@ -1,6 +1,8 @@
 """Offline unit tests for Space Wall's optional assistant_bridge.py."""
 from __future__ import annotations
 
+from email.message import Message
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.request
+from urllib.response import addinfourl
 
 sys.dont_write_bytecode = True
 
@@ -39,6 +43,48 @@ class AssistantBridgeTests(unittest.TestCase):
             res = bridge.dispatch_ask(cfg, {"prompt": "status?", "context": {"spaces": []}})
             self.assertEqual(res, {"reply": "All green.", "actions": []})
             mock_run.assert_called_once()
+
+    def test_http_auth_is_opt_in_and_endpoint_specific(self):
+        example = bridge.load_config(Path(__file__).with_name("space-wall-assistant.example.json"))
+        self.assertEqual(example["backend"]["api_key_env"], "")
+        local = example["backend"]["api_url"]
+        fake = {"OPENAI_API_KEY": "unused", "STUDIO_TOKEN": "demo"}
+        with patch.object(bridge.os, "environ", fake), patch.object(urllib.request, "build_opener") as build:
+            transport = build.return_value.open
+            response = transport.return_value.__enter__.return_value
+            response.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+            for cfg in ({}, {"api_key_env": ""}, {"api_key_env": " "}, example["backend"]):
+                self.assertEqual(bridge.call_openai_compat(cfg, "hello", 7), "ok")
+                req = transport.call_args.args[0]
+                self.assertEqual(req.full_url, local)
+                self.assertFalse(req.has_header("Authorization"))
+            remote = "https://example.org/v1/chat/completions"
+            bridge.call_openai_compat({"api_url": remote}, "hello", 7)
+            self.assertFalse(transport.call_args.args[0].has_header("Authorization"))
+            bridge.call_openai_compat({"api_url": remote, "api_key_env": "STUDIO_TOKEN"}, "hello", 7)
+            req = transport.call_args.args[0]
+            self.assertEqual(req.full_url, remote)
+            self.assertEqual(req.get_header("Authorization"), "Bearer demo")
+            self.assertNotIn("Authorization", req.headers)
+            transport.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "api_url"):
+                bridge.call_openai_compat({"api_key_env": "STUDIO_TOKEN"}, "hello", 7)
+            transport.assert_not_called()
+
+    def test_http_redirect_does_not_replay_workspace(self):
+        url = "https://example.org/assistant"
+        headers = Message()
+        headers["Location"] = "https://example.com/elsewhere"
+        response = addinfourl(io.BytesIO(), headers, url, code=302)
+        response.msg = "Found"
+        # Exercise urllib's actual redirect processing without opening a socket.
+        with patch.object(bridge.os, "environ", {"STUDIO_TOKEN": "demo"}), patch.object(
+            urllib.request.HTTPSHandler, "https_open", return_value=response
+        ) as send:
+            with self.assertRaisesRegex(RuntimeError, "redirected"):
+                bridge.call_openai_compat({"api_url": url, "api_key_env": "STUDIO_TOKEN"}, "hello", 7)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0].full_url, url)
 
     def test_local_chat_jsonl_roundtrip_and_malformed_lines(self):
         with tempfile.TemporaryDirectory() as tmp:

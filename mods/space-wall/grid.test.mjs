@@ -2,9 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   agentNames,
+  applyYoloArgs,
+  normalizeLoungeSort,
+  sortLoungeAgents,
+  yoloFlagsForAgent,
   askProgress,
   attentionQueue,
   batonText,
+  broadcastWaitMs,
   goalOf,
   hubOffers,
   lapLeft,
@@ -2365,11 +2370,91 @@ test("Answer Lap: longest wait first, no repeats, newcomers join, and it ends", 
   assert.equal(s.target, "t1");
   assert.equal(lapLeft(s.lap, later, live), 0);
   assert.deepEqual(stepLap(s.lap, later, live), { lap: null, target: null, left: 0 });
+  // A blocked-only lap walks blocked agents and stops cleanly instead of spilling into finished ones
+  const bq = [
+    { address: "t3", blocked: true, since: 100 },
+    { address: "t1", blocked: false, since: 200 },
+    { address: "t5", blocked: false, since: 300 },
+  ];
+  s = stepLap({ kind: "blocked", seen: [] }, bq, live);
+  assert.equal(s.target, "t3");
+  assert.equal(s.left, 0);
+  assert.deepEqual(stepLap(s.lap, bq, live), { lap: null, target: null, left: 0 });
   // A lap over answers keeps to its own list, whoever else needs something
   s = stepLap({ kind: "answers", only: ["t1", "gone", "t4"], seen: [] }, later, live);
   assert.equal(s.target, "t1");
   assert.equal(stepLap(s.lap, later, live).target, "t4");
   assert.equal(stepLap(null, [], live).lap, null);
+});
+
+test("reconcileSplitTree falls back to shallower tiles or outer edge when last tile is at max depth", () => {
+  // column[a, row[c, column[b, d]]] has d at depth 3; adding a 5th slot must never silently drop it
+  const deepTree = {
+    kind: "run",
+    id: "r0",
+    dir: "column",
+    weight: 1,
+    children: [
+      { kind: "leaf", id: "l-a", slotKey: "sA", weight: 1 },
+      {
+        kind: "run",
+        id: "r1",
+        dir: "row",
+        weight: 1,
+        children: [
+          { kind: "leaf", id: "l-c", slotKey: "sC", weight: 1 },
+          {
+            kind: "run",
+            id: "r2",
+            dir: "column",
+            weight: 1,
+            children: [
+              { kind: "leaf", id: "l-b", slotKey: "sB", weight: 1 },
+              { kind: "leaf", id: "l-d", slotKey: "sD", weight: 1 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const slots = [
+    { spaceId: "sA", terminal: "tA" },
+    { spaceId: "sC", terminal: "tC" },
+    { spaceId: "sB", terminal: "tB" },
+    { spaceId: "sD", terminal: "tD" },
+    { spaceId: "sE", terminal: "tE" },
+  ];
+  const runDepth = (n) => (n?.kind === "run" ? 1 + Math.max(0, ...(n.children || []).map(runDepth)) : 0);
+  const next = reconcileSplitTree(deepTree, slots);
+  const keys = listTreeLeaves(next).map((l) => l.slotKey);
+  assert.equal(keys.length, 5);
+  assert.ok(keys.includes("sE"), "5th slot must appear as a visible leaf");
+  assert.ok(runDepth(next) <= 3, "reconciled tree must stay within MAX_SPLIT_DEPTH");
+});
+
+test("reconcileSlots never duplicates a terminal kept as its own perTerminal tile", () => {
+  const sp = [
+    { id: "sp-a", name: "a" },
+    { id: "sp-e", name: "e" },
+  ];
+  // e's first tab (t-e1) closed, leaving only t-e2 which is already kept in its own perTerminal tile
+  const ps = [
+    { pane: "p-a", terminal: "t-a", space: "sp-a" },
+    { pane: "p-e2", terminal: "t-e2", space: "sp-e" },
+  ];
+  const ag = [
+    { address: "t-a", space: "sp-a", status: "idle" },
+    { address: "t-e2", space: "sp-e", status: "idle" },
+  ];
+  const slots = [
+    { spaceId: "sp-a", spaceIds: ["sp-a"], terminal: "t-a", name: "a" },
+    { spaceId: "sp-e", spaceIds: ["sp-e"], terminal: "t-e1", name: "e" },
+    { spaceId: "sp-e", spaceIds: ["sp-e"], terminal: "t-e2", name: "e", perTerminal: true },
+  ];
+  const next = reconcileSlots(slots, sp, ps, ag);
+  const terms = next.map((s) => s.terminal);
+  assert.deepEqual(terms, ["t-a", "t-e2"]);
+  assert.equal(new Set(terms).size, terms.length);
 });
 
 test("Ask Many: only sends where it can, and only counts real answers", () => {
@@ -2381,9 +2466,21 @@ test("Ask Many: only sends where it can, and only counts real answers", () => {
   const plan = planAsk(ag, ["t1", "t2", "t3", "gone"]);
   assert.deepEqual(plan.targets, ["t1", "t3"]);
   assert.deepEqual(plan.held.map((h) => h.address), ["t2"]);
-  const many = Array.from({ length: 20 }, (_, i) => ({ address: `x${i}`, status: "idle" }));
-  assert.equal(planAsk(many, many.map((a) => a.address)).targets.length, 16);
-  assert.equal(planAsk(many, many.map((a) => a.address)).held.length, 4);
+  const many = Array.from({ length: 40 }, (_, i) => ({ address: `x${i}`, status: "idle" }));
+  assert.equal(planAsk(many, many.map((a) => a.address)).targets.length, 40);
+  assert.equal(planAsk(many, many.map((a) => a.address)).held.length, 0);
+  assert.equal(planAsk(many, many.map((a) => a.address), { max: 16 }).targets.length, 16);
+  assert.equal(planAsk(many, many.map((a) => a.address), { max: 16 }).held.length, 24);
+  // 17 slow sends queued 4/machine need > 32.5 s; wait budget scales cleanly past 30 s
+  const seventeenLocal = Array.from({ length: 17 }, (_, i) => ({ address: `t${i}` }));
+  assert.equal(broadcastWaitMs(seventeenLocal), 40000);
+  // 16 local + 16 remote run in parallel across two machines -> 4 batches -> 33 s
+  const splitMachines = [
+    ...Array.from({ length: 16 }, (_, i) => ({ address: `t${i}` })),
+    ...Array.from({ length: 16 }, (_, i) => ({ address: `peer-a/t${i}` })),
+  ];
+  assert.equal(broadcastWaitMs(splitMachines), 33000);
+  assert.equal(broadcastWaitMs([{ address: "t1" }]), 30000);
 
   const ask = {
     since: { t1: 100, t3: 200 },
@@ -2482,4 +2579,101 @@ test("agents without labels are told apart, and a number stays with its agent", 
   assert.deepEqual(Object.fromEntries(names), { t2: "api #1", t10: "api #2", t3: "Rook", t4: "Juno" });
   assert.deepEqual(agentNames([...list].reverse().map((x) => ({ ...x, status: "blocked" })), new Map([["t4", { name: "Juno" }]])).get("t10"), "api #2");
   assert.equal(new Set(names.values()).size, list.length);
+});
+
+test("applyYoloArgs appends verified per-agent skip-permission flags idempotently", () => {
+  const claude = { key: "claude", run: ["claude"] };
+  const codex = { key: "codex", run: ["codex", "--no-daemon"] };
+  const agy = { key: "antigravity", run: ["agy"] };
+  const gemini = { key: "gemini", run: ["gemini"] };
+  const pi = { key: "pi", run: ["pi"] };
+
+  assert.deepEqual(applyYoloArgs(claude, false), ["claude"]);
+  assert.deepEqual(applyYoloArgs(claude, true), ["claude", "--dangerously-skip-permissions"]);
+  assert.deepEqual(applyYoloArgs(codex, true), ["codex", "--no-daemon", "--dangerously-bypass-approvals-and-sandbox"]);
+  assert.deepEqual(applyYoloArgs(agy, true), ["agy", "--dangerously-skip-permissions"]);
+  assert.deepEqual(applyYoloArgs(gemini, true), ["gemini", "--yolo"]);
+  assert.deepEqual(applyYoloArgs(pi, true), ["pi"]);
+  // Idempotent when flag already present
+  assert.deepEqual(applyYoloArgs({ key: "claude", run: ["claude", "--dangerously-skip-permissions"] }, true), [
+    "claude",
+    "--dangerously-skip-permissions",
+  ]);
+  // Matches by binary basename even without key
+  assert.deepEqual(yoloFlagsForAgent({ run: ["C:\\bin\\agy.exe"] }), ["--dangerously-skip-permissions"]);
+});
+
+test("sortLoungeAgents supports Space-grouped (merged/unmerged, unnamed last), A-Z natural, and Status modes", () => {
+  const spaceById = new Map([
+    ["s-api-local", { id: "s-api-local", name: "api", named: true, machine: null }],
+    ["s-api-remote", { id: "s-api-remote", name: "api", named: true, machine: "buildbox" }],
+    ["s-alpha", { id: "s-alpha", name: "alpha", named: true, machine: null }],
+    ["s-unnamed", { id: "s-unnamed", name: "temp", named: false, machine: null }],
+  ]);
+  const list = [
+    { address: "t10", space: "s-api-local", status: "idle" },
+    { address: "t2", space: "s-api-remote", status: "blocked" },
+    { address: "t3", space: "s-alpha", status: "working" },
+    { address: "t4", space: "s-unnamed", status: "done" },
+    { address: "t1", space: "s-api-local", status: "idle" },
+  ];
+  const names = new Map([
+    ["t10", "api #10"],
+    ["t2", "Atlas"],
+    ["t3", "Nova"],
+    ["t4", "Wanderer"],
+    ["t1", "api #2"],
+  ]);
+
+  assert.equal(normalizeLoungeSort("weird"), "space");
+  assert.equal(normalizeLoungeSort("az"), "az");
+
+  // Space mode (merged): alpha -> api (api #2, api #10, Atlas in one group) -> unnamed last
+  const bySpace = sortLoungeAgents(list, { sort: "space", spaceById, names, mergeByName: true });
+  assert.deepEqual(bySpace.map((x) => x.agent.address), ["t3", "t1", "t10", "t2", "t4"]);
+  assert.equal(bySpace[1].groupKey, bySpace[3].groupKey);
+  assert.notEqual(bySpace[0].groupKey, bySpace[1].groupKey);
+
+  // Space mode (unmerged): local api comes before buildbox api
+  const unmerged = sortLoungeAgents(list, { sort: "space", spaceById, names, mergeByName: false });
+  assert.deepEqual(unmerged.map((x) => x.agent.address), ["t3", "t1", "t10", "t2", "t4"]);
+  assert.notEqual(unmerged[1].groupKey, unmerged[3].groupKey);
+
+  // A-Z mode: pure alphabetical across all spaces with natural numeric sort
+  const byAz = sortLoungeAgents(list, { sort: "az", spaceById, names });
+  assert.deepEqual(byAz.map((x) => x.agent.address), ["t1", "t10", "t2", "t3", "t4"]);
+  assert.equal(byAz[0].groupKey, "");
+
+  // Status mode: rankOf wins first
+  const rankOf = (a) => (a.status === "blocked" ? 0 : a.status === "done" ? 1 : a.status === "working" ? 2 : 3);
+  const byStatus = sortLoungeAgents(list, { sort: "status", spaceById, names, rankOf });
+  assert.deepEqual(byStatus.map((x) => x.agent.address), ["t2", "t4", "t3", "t1", "t10"]);
+
+  // MRU / LRU modes: sort by recency (descending for MRU, ascending for LRU) with stable A-Z tie-break
+  assert.equal(normalizeLoungeSort("mru"), "mru");
+  assert.equal(normalizeLoungeSort("LRU"), "lru");
+  const used = { t1: 5000, t2: 9000, t3: 5000, t4: 1000, t10: 0 };
+  const lastUsedOf = (a) => used[a.address] ?? 0;
+  const byMru = sortLoungeAgents(list, { sort: "mru", spaceById, names, lastUsedOf });
+  assert.deepEqual(byMru.map((x) => x.agent.address), ["t2", "t1", "t3", "t4", "t10"]);
+  assert.equal(byMru[0].groupKey, "");
+
+  const byLru = sortLoungeAgents(list, { sort: "lru", spaceById, names, lastUsedOf });
+  assert.deepEqual(byLru.map((x) => x.agent.address), ["t10", "t4", "t1", "t3", "t2"]);
+  assert.equal(byLru[0].groupKey, "");
+
+  // Fallback to agent.since when lastUsedOf is omitted
+  const withSince = [
+    { address: "t1", space: "s-api-local", since: 200 },
+    { address: "t2", space: "s-api-remote", since: 800 },
+    { address: "t3", space: "s-alpha", since: 400 },
+  ];
+  assert.deepEqual(
+    sortLoungeAgents(withSince, { sort: "mru", spaceById, names }).map((x) => x.agent.address),
+    ["t2", "t3", "t1"],
+  );
+  assert.deepEqual(
+    sortLoungeAgents(withSince, { sort: "lru", spaceById, names }).map((x) => x.agent.address),
+    ["t1", "t3", "t2"],
+  );
 });

@@ -36,7 +36,8 @@ MOD_FILES.update(
 )
 MOD_FILES.update(
     f"icons/{name}.svg"
-    for name in "plus minus swap-h swap-v maximize restore expand close add-col-right add-row-bottom grip bookmark panel-right".split()
+    for name in ("plus minus swap-h swap-v maximize restore expand close add-col-right add-row-bottom "
+                 "grip bookmark panel-right board broadcast layout outline search sliders").split()
 )
 ROOT_FILES = {
     "README.md",
@@ -47,6 +48,21 @@ ROOT_FILES = {
     "demo.gif",
     "layouts/space-wall.json",
     "docs/ASSISTANT.md",
+    "docs/RECALL.md",
+    "examples/my-words/mod.json",
+    "examples/my-words/main.js",
+    "examples/recall/main.js",
+    "examples/recall/client.js",
+    "examples/recall/mod.json",
+    "examples/recall/board.py",
+    "examples/recall/catalog.py",
+    "examples/recall/indexer.py",
+    "examples/recall/install.py",
+    "examples/recall/model.py",
+    "examples/recall/personal.py",
+    "examples/recall/recall.py",
+    "examples/recall/sources.py",
+    "examples/recall/test_recall.py",
     "docs/USER-HUB.md",
     "examples/assistant-feed/mod.json",
     "examples/assistant-feed/main.js",
@@ -79,6 +95,11 @@ SECRET_PATTERNS = re.compile(
 SVG_FORBIDDEN = re.compile(r"(?i)<script\b|<foreignObject\b|javascript:|\bon[a-z]+\s*=|https?://")
 SVG_STD_XMLNS = re.compile(r'xmlns(?::xlink)?="http://www\.w3\.org/(?:2000/svg|1999/xlink)"')
 
+
+# Static regression check for common accidental IO in the wall itself.
+# Optional examples are separate installs with their own permissions.
+CORE_IO = re.compile(r"(?<![.\w])(?:exec|fetch|WebSocket|XMLHttpRequest|readTextFile|writeTextFile)\s*\("
+                     r"|\bimport\s*\{[^}]*\b(?:exec|fetch|readTextFile|writeTextFile)\b[^}]*\}\s*from")
 
 def _walk_layout_mods(node: object, found: set[str]) -> None:
     if isinstance(node, dict):
@@ -139,6 +160,8 @@ def verify(root: Path = ROOT, check_tag: str | None = None) -> tuple[str, dict[s
                 raise ValueError(f"UTF-8 BOM not allowed in {name}")
             if name != ".github/scripts/verify_repo.py" and SECRET_PATTERNS.search(content):
                 raise ValueError(f"Secret-like token found in {name}")
+            if name in {"mods/space-wall/grid.js", "mods/space-wall/main.js"} and CORE_IO.search(content):
+                raise ValueError(f"Unexpected IO in {name}")
             if name.endswith(".json"):
                 json.loads(content)
             if name.endswith(".svg"):
