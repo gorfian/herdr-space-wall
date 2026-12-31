@@ -234,7 +234,7 @@ class LocalSources(Corpus):
         self.add("field-notes.txt", "Which field notes?")
         self.add("Copper vase.png", b"secret pixels")
         self.add("garden.py", "x = 'petal'")
-        with patch.object(sources, "BLOCKED", {"private", "creds"}):
+        with patch.object(sources, "BLOCKED", {"secret", "creds"}):
             sources.manage(self.home, "add", dict(type="artifacts", value=str(self.docs)))
         self.settings["collections"] = sources.optional(self.home)
         ix = self.scan()
